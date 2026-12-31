@@ -40,8 +40,11 @@ The separate FFmpeg-compatible `smear` command still forwards FFmpeg's
 It requires explicit hardware mode and native size. For the other formats,
 Smear downloads the requested pictures. Planar packing, scaling, colour
 conversion, stacking and PNG encoding run on the CPU. The thread argument
-controls CPU decoding and allows two concurrent native planar writers
-when greater than one. VideoToolbox schedules its own decoder work.
+controls CPU decoding. Values above one allow concurrent native planar
+writes. On macOS they also let two workers convert a pair for
+an explicit `WxH` output. Each worker uses its own buffers. The writer
+keeps the original track order. Use one worker to share a single conversion
+buffer across the lenses. VideoToolbox schedules its own decoder work.
 
 ## Consume surfaces in Blood
 

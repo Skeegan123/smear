@@ -146,17 +146,19 @@ def conflicting_range(src, refs):
 def converted_ten_bit(src):
     # The hardware download must unpack P010 into the same samples used
     # by both the luma-only and full-colour CPU conversion paths.
-    for form in ("gray", "rgb24", "png", "stack"):
+    for form in ("gray", "rgb24", "png", "stack", "yuv"):
         gpu = Path("hardware-" + form)
+        serial = Path("single-worker-" + form)
         cpu = Path("cpu-" + form)
         indices = [0, 1, 23]
         rows = example(src, gpu, indices, form, "160x96")
+        assert example(src, serial, indices, form, "160x96", workers=1) == rows
         cpu.mkdir()
         p = run(EXTRACT, "--hwaccel", "none", src, "pair", "0,1,23", form, "160x96", 3, cpu, env=NATIVE)
         assert rows == [tuple(map(int, r)) for r in list(csv.reader(p.stdout.decode().splitlines()))[1:]]
         assert sorted(f.name for f in gpu.iterdir()) == sorted(f.name for f in cpu.iterdir())
         for path in gpu.iterdir():
-            assert path.read_bytes() == (cpu / path.name).read_bytes()
+            assert path.read_bytes() == (cpu / path.name).read_bytes() == (serial / path.name).read_bytes()
     print("PASS 10-bit hardware and CPU converted outputs")
 
 

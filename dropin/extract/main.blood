@@ -153,8 +153,7 @@ priv fn run(args: Vec<str>) needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, std.
         "png" | "yuv" | "crc32" | "metal" => .Own, "rgb24" => .Rgb, "gray" => .Gray, "stack" => .Rgba,
         _ => fail dropin.hand(USAGE),
     }
-    let sheets: Vec<dropin.Sheet> = []
-    let presses: Vec<dropin.Press> = []
+    let converters: Vec<Converter> = []
     if form == "crc32" && size != "native" { fail dropin.hand("checksums use native YUV") }
     let raw = (form == "yuv" || form == "crc32") && size == "native"
     if !raw && !metal {
@@ -165,15 +164,15 @@ priv fn run(args: Vec<str>) needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, std.
                 if fields.len() != 2 { fail dropin.hand(USAGE) }
                 (dropin.whole_of(fields[0], "width")?, dropin.whole_of(fields[1], "height")?)
             }
-            if stack && !sheets.is_empty() && size == "native" && (sheets[0].w != w || sheets[0].h != h) { fail dropin.hand("give a common size for the two pictures") }
+            if stack && !converters.is_empty() && size == "native" && (converters[0].shape.0 != w || converters[0].shape.1 != h) { fail dropin.hand("give a common size for the two pictures") }
             let to = dropin.Finish { paper: if form == "png" { .Png } else { .Plain }, pixels, w, h, pixel: dropin.new_pixel(s.pixel, s.w, s.h, w, h) }
-            presses.push(dropin.Press.new(s, to)?)
-            sheets.push(move s)
+            let press = dropin.Press.new(s, to)?
+            converters.push(Converter { shape: (s.w, s.h, s.depth), press: move press })
         }
     }
     let o = Output {
-        form, folder, raw, stack, metal, threads, sheets: move sheets, presses: move presses,
-        files: Vec.new_linear(), caches: Vec.new_linear(), buf: std.bytes.Bytes.new(), out: std.bytes.Bytes.new(),
+        form, folder, raw, stack, metal, threads, converters: move converters, scaled: size != "native",
+        files: Vec.new_linear(), caches: Vec.new_linear(), buf: std.bytes.Bytes.new(),
         other: std.sync.Mutex.new(std.bytes.Bytes.new()),
     }
     defer o.close()
@@ -211,6 +210,62 @@ priv fn run(args: Vec<str>) needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, std.
     close_files(mut o.files)?
 }
 
+priv struct Scratch {
+    samples: std.bytes.Bytes = std.bytes.Bytes.new()
+    out: std.bytes.Bytes = std.bytes.Bytes.new()
+}
+
+priv struct Converter {
+    shape: (u64, u64, u64)
+    press: dropin.Press
+    scratch: Scratch = Scratch {}
+    error: Option<str> = .None
+}
+
+priv fn Scratch.make(mut b: Scratch, p: Frames, k: u64, mut press: dropin.Press)
+    needs { std.tasks.Tasks, hevc.apple.Native } fails { dropin.Hand, hevc.Bad } {
+    let luma = press.luma_only()
+    match p {
+        .Apple(images) => download(images[k], mut b.samples, luma)?
+        .Cpu(pictures) => {
+            let f: view hevc.Frame = pictures[k]
+            if f.chroma_depth != f.depth { fail dropin.hand("the picture format changed") }
+            b.samples.clear()
+            if luma { for j in 0..f.pieces() / 3 { f.write_piece(j, mut b.samples) } }
+            else { f.write(mut b.samples) }
+        }
+    }
+    press.make(b.samples.view_of(), mut b.out)?
+}
+
+priv fn convert(p: Frames, mut jobs: [Converter], files: [std.os.Fd], stack: bool, parallel: bool)
+    needs { std.sys.Fs, std.tasks.Tasks, hevc.apple.Native } fails { std.sys.IoError, dropin.Hand, hevc.Bad } {
+    for k in 0..jobs.len() {
+        if p.shape(k) != jobs[k].shape { fail dropin.hand("the picture format changed") }
+    }
+    if parallel && jobs.len() == 2 && std.os.target() is .MacOs {
+        // Scale the two pictures on separate CPU workers on the Mac.
+        // Wait for both before writing either half of a stack.
+        std.tasks.par_for_chunks_mut(mut jobs, 1) { k, lane =>
+            lane[0].scratch.make(p, k, mut lane[0].press) catch {
+                hevc.Bad { why } | dropin.Hand { why } => lane[0].error = .Some(why)
+            }
+        }
+        for c in jobs { if c.error is .Some(why) { fail dropin.hand(why) } }
+        for k in 0..jobs.len() {
+            std.sys.Fs.write_all(files[if stack { 0u64 } else { k }], jobs[k].scratch.out)?
+        }
+    } else {
+        // The serial path reuses a single scratch buffer across lenses.
+        let scratch = std.mem.replace(mut jobs[0].scratch, Scratch {})
+        for k in 0..jobs.len() {
+            scratch.make(p, k, mut jobs[k].press)?
+            std.sys.Fs.write_all(files[if stack { 0u64 } else { k }], scratch.out)?
+        }
+        jobs[0].scratch = move scratch
+    }
+}
+
 priv struct Output {
     form: str
     folder: str
@@ -218,12 +273,11 @@ priv struct Output {
     stack: bool
     metal: bool
     threads: u64
-    sheets: Vec<dropin.Sheet>
-    presses: Vec<dropin.Press>
+    converters: Vec<Converter>
+    scaled: bool
     files: Vec<std.os.Fd>
     caches: Vec<hevc.apple.TextureCache>
     buf: std.bytes.Bytes
-    out: std.bytes.Bytes
     other: std.sync.Mutex<std.bytes.Bytes>
     told: bool = false
 }
@@ -267,22 +321,7 @@ priv fn Output.emit(mut o: Output, clocks: [hevc.Clock], p: Frames, say: bool)
         let crc = o.form == "crc32"
         write_planar(p, o.files, crc, clocks.len() == 2 && o.threads > 1, o.other, mut o.buf)?
     } else {
-        for k in 0..clocks.len() {
-            let s = o.sheets[k]
-            let luma = o.presses[k].luma_only()
-            if p.shape(k) != (s.w, s.h, s.depth) { fail dropin.hand("the picture format changed") }
-            match p {
-                .Apple(images) => download(images[k], mut o.buf, luma)?
-                .Cpu(pictures) => {
-                    let f: view hevc.Frame = pictures[k]
-                    if f.chroma_depth != s.depth { fail dropin.hand("the picture format changed") }
-                    o.buf.clear()
-                    if luma { for j in 0..f.pieces() / 3 { f.write_piece(j, mut o.buf) } } else { f.write(mut o.buf) }
-                }
-            }
-            o.presses[k].make(o.buf.view_of(), mut o.out)?
-            std.sys.Fs.write_all(o.files[if o.stack { 0u64 } else { k }], o.out)?
-        }
+        convert(p, mut o.converters, o.files, o.stack, o.scaled && o.threads > 1)?
         if o.form == "png" { close_files(mut o.files)? }
     }
     // Only announce the index after writing every selected track.

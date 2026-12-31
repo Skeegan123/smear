@@ -98,7 +98,9 @@ fn read_pair(fd: std.os.Fd, outputs: [std.os.Fd], wanted: [u64]) needs { std.sys
   to a buffer. `pieces` and `write_piece` allow smaller writes. The
   [complete caller](../dropin/extract/main.blood) writes native YUV for
   both tracks concurrently when using more than one thread per track.
-  It converts one picture at a time with the drop-in scaler and encoder.
+  It reuses the drop-in scaler and encoder. On macOS, with more than one
+  thread and an explicit output size, the two lenses convert concurrently
+  and the caller writes the results in track order.
 
 For sequential decoding, `Units.of_track(move movie, track, keys_only)`
 selects an absolute track using the container's own edit plan. The older
