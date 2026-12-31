@@ -26,14 +26,16 @@ pub fn Clock.same_time(a: Clock, b: Clock) -> bool {
 
 /// Only metadata grows with the length of the film. Keep the presentation
 /// clock separately from the (usually much shorter) list of decode runs.
-struct Schedule {
-    track: u64
-    scale: u64
-    times: Vec<i64> = []
-    parts: Vec<mp4.Part> = []
+pub struct Schedule {
+    pub track: u64
+    pub scale: u64
+    /// Every display time, including the ones a sparse request skips.
+    pub times: Vec<i64> = []
+    /// Packet runs needed by the request, including hidden references.
+    pub parts: Vec<mp4.Part> = []
 }
 
-priv fn Schedule.clock(s: Schedule, i: u64) -> Clock {
+pub fn Schedule.clock(s: Schedule, i: u64) -> Clock {
     Clock { track: s.track, index: i, pts: s.times[i], timescale: s.scale }
 }
 
@@ -156,6 +158,26 @@ priv fn read_at(m: mp4.Movie, data: [u8], clocks: [Clock], mut videos: Vec<Video
     }
 }
 
+/// Validate the complete display timelines before opening either decoder.
+/// The software and VideoToolbox paths use the same edits and seek points.
+pub fn schedules(m: mp4.Movie, data: [u8], tracks: [u64], indices: [u64]) -> Vec<Schedule> fails { Bad } {
+    if tracks.is_empty() || tracks.len() > 2 || (tracks.len() == 2 && tracks[0] >= tracks[1]) {
+        fail Bad { why: "give one track or two distinct tracks in file order" }
+    }
+    if data.len() != m.size { fail Bad { why: "movie size differs from the mapped file" } }
+    for i in 1..indices.len() {
+        if indices[i] <= indices[i - 1] { fail Bad { why: "display indices must increase" } }
+    }
+    let plans: Vec<Schedule> = []
+    for k in tracks {
+        let s = schedule(m, k, indices) catch { mp4.Bad { why } => fail Bad { why }, _ => ? }
+        validate_parts(m, k, s.parts)?
+        plans.push(move s)
+    }
+    if plans.len() == 2 { check_pair(plans[0], plans[1])? }
+    move plans
+}
+
 /// Read one or two absolute track indices in file order. Resolve video
 /// ordinals with [[video_track]]. An empty indices slice means every
 /// picture, otherwise give strictly increasing zero-based display indices.
@@ -163,25 +185,12 @@ priv fn read_at(m: mp4.Movie, data: [u8], clocks: [Clock], mut videos: Vec<Video
 /// until it returns, including on error. One thread per track runs inline.
 @inline
 pub fn extract(m: mp4.Movie, data: [u8], tracks: [u64], indices: [u64], threads: u64, see: ([Clock], [Frame]) -> () fails E) needs { std.tasks.Tasks } fails { Bad, E } {
-    if tracks.is_empty() || tracks.len() > 2 || (tracks.len() == 2 && tracks[0] >= tracks[1]) {
-        fail Bad { why: "give one track or two distinct tracks in file order" }
-    }
-    if data.len() != m.size { fail Bad { why: "movie size differs from the mapped file" } }
     if threads == 0 || threads > 64 { fail Bad { why: "give 1 to 64 decoder threads per track" } }
-    for i in 1..indices.len() {
-        if indices[i] <= indices[i - 1] { fail Bad { why: "display indices must increase" } }
-    }
-    let plans: Vec<Schedule> = []
-    let inputs: Vec<Units> = []
-    for k in tracks {
-        let s = schedule(m, k, indices) catch { mp4.Bad { why } => fail Bad { why }, _ => ? }
-        inputs.push(Units.indexed(m, k, std.mem.take(mut s.parts))?)
-        plans.push(move s)
-    }
-    if plans.len() == 2 { check_pair(plans[0], plans[1])? }
+    let plans = schedules(m, data, tracks, indices)?
     let crews = Vec.new_linear<Crew>()
     let videos = Vec.new_linear<Video>()
-    for u in move inputs {
+    for s in mut plans {
+        let u = Units.indexed(s.track, std.mem.take(mut s.parts))
         crews.push_linear(Crew.new())
         videos.push_linear(Video.new(move u, Options { threads }))
     }

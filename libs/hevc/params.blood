@@ -28,6 +28,8 @@ pub struct Sequence {
     /// Bits of luma and of chroma samples.
     pub depth: u64 = 8
     pub chroma_depth: u64 = 8
+    /// video_full_range_flag, if video_signal_type_present_flag was set.
+    pub full_range: Option<bool> = .None
     pub order_bits: u64 = 0
     /// How many pictures the buffer holds, how many can wait for others in it, and how long (0: no limit).
     pub buffer: u64 = 1
@@ -298,12 +300,13 @@ priv fn skip_hrd(mut r: Reader, d: [u8], layers: u64) fails { Bad } {
     }
 }
 
-/// vui_parameters (E.2.1), only to get past them.
-priv fn skip_vui(mut r: Reader, d: [u8], layers: u64) fails { Bad } {
+/// vui_parameters (E.2.1). A hardware decoder must request the original range.
+priv fn read_vui(mut r: Reader, d: [u8], layers: u64, mut full: Option<bool>) fails { Bad } {
     if r.flag(d)? && r.bits(d, 8)? == 255 { r.skip(32)? }
     if r.flag(d)? { r.skip(1)? }
     if r.flag(d)? {
-        r.skip(4)?
+        r.skip(3)?
+        full = .Some(r.flag(d)?)
         if r.flag(d)? { r.skip(24)? }
     }
     if r.flag(d)? { for _ in 0..2 { let _ = r.ue(d, 5)? } }
@@ -407,7 +410,7 @@ pub fn Sequence.read(d: [u8], mut id: u64) -> Sequence fails { Bad } {
         // Nothing in there changes the pictures. Some old encoders wrote it wrongly; then the flags for extensions behind it cannot be
         // found, but the profiles accepted above have none.
         let behind = r
-        if (try skip_vui(mut behind, d, more_layers + 1)) is .Err(_) { return move s }
+        if (try read_vui(mut behind, d, more_layers + 1, mut s.full_range)) is .Err(_) { return move s }
         r = behind
     }
     if r.flag(d)? {
