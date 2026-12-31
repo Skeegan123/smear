@@ -8,6 +8,8 @@ namespace dropin
 pub struct Film {
     pub movie: mp4.Movie
     pub track: u64
+    /// Keep the selected packet table for timing checks and the eventual seek.
+    priv lane: Lane
     pub sheet: Sheet
     /// What the headers say about the pictures.
     pub looks: Looks
@@ -120,15 +122,17 @@ pub fn Film.open(path: str, move m: mp4.Movie, k: u64, told: u64, others: u64) -
         bytes += q.size
     }
     if hevc { end = std.num.min(end, l.until + l.shift) }
-    Film { movie: move m, track: k, frame_bytes: bytes / std.num.max(1, l.packets.len()), sheet: move sheet, looks: move looks, step, scale: l.scale, end, shift: l.shift, shown: told > 0, sounding: others > 0 }
+    Film {
+        movie: move m, track: k, frame_bytes: bytes / std.num.max(1, l.packets.len()), sheet: move sheet, looks: move looks,
+        step, scale: l.scale, end, shift: l.shift, shown: told > 0, sounding: others > 0, lane: move l,
+    }
 }
 
 /// Whether a picture begins exactly at this time, in millionths of a second. Without a filter for the rate ffmpeg fills a steady rate from the start of the part on. When the first picture
 /// comes a little later, it may show one twice or leave one out, by rules that are not in its manual.
 pub fn Film.begins_at(f: Film, us: u64) -> bool fails { Hand } {
     let want = ticks(us.to_i64(), f.scale)?
-    let l = lane_of(f.movie, Stream { input: 0, number: f.track })?
-    for q in l.packets { if q.pts + l.shift == want { return true } }
+    for q in f.lane.packets { if q.pts + f.shift == want { return true } }
     false
 }
 
@@ -137,7 +141,7 @@ pub fn Film.begins_at(f: Film, us: u64) -> bool fails { Hand } {
 fn Film.leans(f: Film, us: u64) -> bool fails { Hand } {
     if f.shown { return false }
     let want = ticks(us.to_i64(), f.scale)?
-    let l = lane_of(f.movie, Stream { input: 0, number: f.track })?
+    let l: view Lane = f.lane
     for i in 0..l.packets.len() {
         let k = l.packets[i]
         if !k.key || k.pts + l.shift <= want || k.dts + l.shift > want { continue }
@@ -163,7 +167,7 @@ pub fn Film.check_part(f: Film, part: Span, mut w: Wanted, gif: bool) fails { Ha
         // the end of a part may be a picture later too.
         if w.from > 0 || !f.begins_at(0)? {
             let want = ticks(w.from.to_i64(), f.scale)?
-            let first = f.first_from(want)?
+            let first = f.first_from(want)
             if first == std.i64.MAX || place_of(first - want, num, den, f.scale) != 0 { fail hand("the part begins long before its first picture") }
             if w.long is .Some(_) && first != want { fail hand("the part begins between two pictures") }
         }
@@ -171,7 +175,7 @@ pub fn Film.check_part(f: Film, part: Span, mut w: Wanted, gif: bool) fails { Ha
     if w.rate is .None && !f.begins_at(w.from)? {
         let one = w.most == .Some(1)
         let want = ticks(w.from.to_i64(), f.scale)?
-        let first = f.first_from(want)?
+        let first = f.first_from(want)
         let .Some((d, s)) = f.step else {
             if one { return }
             fail hand("the part begins between two pictures")
@@ -184,9 +188,9 @@ pub fn Film.check_part(f: Film, part: Span, mut w: Wanted, gif: bool) fails { Ha
 }
 
 /// When the first picture at or behind a time is shown, or the largest number.
-fn Film.first_from(f: Film, want: i64) -> i64 fails { Hand } {
+fn Film.first_from(f: Film, want: i64) -> i64 {
     let first = std.i64.MAX
-    for q in lane_of(f.movie, Stream { input: 0, number: f.track })?.packets { if q.pts + f.shift >= want { first = std.num.min(first, q.pts + f.shift) } }
+    for q in f.lane.packets { if q.pts + f.shift >= want { first = std.num.min(first, q.pts + f.shift) } }
     first
 }
 
@@ -303,7 +307,7 @@ priv fn paint_orders(crew: Crew, queue: std.sync.Channel<Order>, s: Sheet, tray:
 
 /// Decodes what is wanted and gives it to threads that make files, or that fill the tray when there is one.
 priv fn Film.run(f: Film, input: mp4.Input, w: Wanted, quick: bool, front: str, to: Finish, folder: str, door: Option<Door>, trays: [Tray], mut pulse: Pulse) -> u64 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, std.tasks.Tasks, dropin.system.Kernel, net.Web } fails { Hand } {
-    let l = lane_of(f.movie, Stream { input: 0, number: f.track })?
+    let l: view Lane = f.lane
     // Decoding begins at the last key picture that is not later than the first picture that is wanted.
     let from = ticks(w.from.to_i64(), f.scale)?
     let first: u64 = 0
@@ -431,6 +435,10 @@ priv fn print_orders(crew: Crew, queue: std.sync.Channel<Order>, s: Sheet, to: F
             let fits = frame.form() == (s.w, s.h, s.depth, s.tall)
             if fits {
                 if plain { out.clear(); frame.write(mut out) }
+                else if press.luma_only() && frame is .B(f) {
+                    raw.clear()
+                    for j in 0..f.pieces() / 3 { f.write_piece(j, mut raw) }
+                }
                 else { raw.clear(); frame.write(mut raw) }
             }
             crew.give_back(move frame)

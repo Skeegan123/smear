@@ -90,17 +90,35 @@ priv fn run(args: Vec<str>) needs { std.sys.Fs, std.sys.Stdio, std.tasks.Tasks }
     defer files.drain_with { move f => std.sys.Fs.close_quiet(move f) }
     let buf = std.bytes.Bytes.new()
     let out = std.bytes.Bytes.new()
+    let other = std.sync.Mutex.new(std.bytes.Bytes.new())
+    defer { let _ = std.sync.Mutex.into_inner(move other) }
     std.sys.Stdio.write_out(b"index,track,pts,timescale,width,height,depth\n")?
     hevc.extract(m, map.view_of(), tracks, indices, threads) { clocks, pictures =>
+        if form != "png" && files.len() == 0 {
+            if stack { files.push_linear(fresh("$folder/stack.rgba")?) }
+            else { for c in clocks { files.push_linear(fresh("$folder/track-${c.track}.$form")?) } }
+        }
+        // Write the two planar streams independently. Join before returning
+        // the borrowed pictures, with just one small buffer per output.
+        if raw {
+            let crc = form == "crc32"
+            if clocks.len() == 2 && threads > 1 {
+                let pair = scope {
+                    let a = fork { other.with { mut scratch => try yuv(pictures[0], files[0], crc, mut scratch) } }
+                    let b = try yuv(pictures[1], files[1], crc, mut buf)
+                    (a.join_ok(), move b)
+                }
+                let (left, right) = move pair
+                left?
+                right?
+            } else {
+                for k in 0..clocks.len() { yuv(pictures[k], files[k], crc, mut buf)? }
+            }
+        }
         for k in 0..clocks.len() {
             let c = clocks[k]
             let f: view hevc.Frame = pictures[k]
-            let slot = if stack { 0u64 } else { k }
-            if form != "png" && files.len() == slot {
-                let name = if stack { "stack.rgba" } else { "track-${c.track}.$form" }
-                files.push_linear(fresh("$folder/$name")?)
-            }
-            if raw { yuv(f, files[slot], form == "crc32", mut buf)? } else {
+            if !raw {
                 let s = sheets[k]
                 if f.width != s.w || f.height != s.h || f.depth != s.depth || f.chroma_depth != s.depth { fail dropin.hand("the picture format changed") }
                 buf.clear()
@@ -110,7 +128,7 @@ priv fn run(args: Vec<str>) needs { std.sys.Fs, std.sys.Stdio, std.tasks.Tasks }
                     let image = fresh("$folder/track-${c.track}-${c.index}.png")?
                     defer std.sys.Fs.close(move image)?
                     std.sys.Fs.write_all(image, out)?
-                } else { std.sys.Fs.write_all(files[slot], out)? }
+                } else { std.sys.Fs.write_all(files[if stack { 0u64 } else { k }], out)? }
             }
             let row = "${c.index},${c.track},${c.pts},${c.timescale},${f.width},${f.height},${f.depth}\n"
             std.sys.Stdio.write_out(std.bytes.of_str(row))?

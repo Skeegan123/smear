@@ -139,6 +139,7 @@ pub struct Press {
     png: Vec<frames.Maker>
     jpeg: Vec<jpeg.Maker>
     webp: Vec<webp.Maker>
+    mixer: Vec<frames.Mixer> = []
     /// Pictures between two steps.
     one: Vec<u8> = []
     two: Vec<u8> = []
@@ -181,7 +182,9 @@ pub fn Press.new(from: Sheet, to: Finish) -> Press fails { Hand } {
                 }
             }
             if to.paper == .Jpeg || (to.paper == .Plain && to.pixels == .Own) {
-                if to.w % 2 != 0 || to.h % 2 != 0 { fail hand("a JPEG file of an odd size") }
+                if to.w % 2 != 0 || to.h % 2 != 0 {
+                    fail hand(if to.paper == .Jpeg { "a JPEG file of an odd size" } else { "planar YUV of an odd size" })
+                }
                 let kind: scale.Format = if from.depth > 8 { if from.tall { .Yuv422p10le } else { .Yuv420p10le } } else if from.tall { .Yuv422p } else { .Yuv420p }
                 if resized { p.scalers.push(scale.Scaler.new(kind, (from.w, from.h), (to.w, to.h), to.filter, .Centre)?) }
             } else if p.luma_only() {
@@ -225,7 +228,10 @@ pub fn Press.new(from: Sheet, to: Finish) -> Press fails { Hand } {
             if from.grain == .Gray { fail hand("a picture in gray becomes a WebP file") }
             p.webp.push(webp.Maker.new())
         }
-        .Raw | .Plain => if from.grain != .Planar { fail hand("pixels are only made of films") }
+        .Raw | .Plain => {
+            if from.grain != .Planar { fail hand("pixels are only made of films") }
+            if p.scalers.is_empty() && (to.paper == .Raw || (to.pixels != .Own && !p.luma_only())) { p.mixer.push(frames.Mixer.new(from.w)) }
+        }
     }
     p
 }
@@ -381,24 +387,24 @@ priv fn Press.make_plain(mut p: Press, src: [u8], mut out: std.bytes.Bytes) need
             } else { out.push_bytes(p.png[0].make(if resized { p.one.view_of() } else { src })) }
         }
         .Raw | .Plain => {
-            if !resized {
+            let kind = if p.to.paper == .Raw { Pixels.Rgb } else { p.to.pixels }
+            if resized {
+                if kind == .Rgb { out.push_bytes(p.one) }
+                else {
+                    let row = 3 * p.to.w
+                    for y in 0..p.to.h { pack_row(kind, p.one[y * row..(y + 1) * row], mut p.three, mut out) }
+                }
+            } else {
                 let .Some(k) = frames.Matrix.named(p.from.space, if p.from.full { "pc" } else { "tv" }) else { fail hand("colours of the kind ${p.from.space}") }
                 let (w, h) = (p.from.w, p.from.h)
-                let m = frames.Mixer.new(w)
-                sized(mut p.two, 3 * w * h)
+                sized(mut p.two, 3 * w)
                 let (n, c) = (w * h, w / 2 * (h / 2))
                 for y in 0..h {
-                    if y % 2 == 0 { m.colour(k, src[n + y / 2 * (w / 2)..n + c], src[n + c + y / 2 * (w / 2)..n + 2 * c], w) }
-                    m.row(k, src[y * w..(y + 1) * w], mut p.two[3 * w * y..3 * w * (y + 1)])
+                    if y % 2 == 0 { p.mixer[0].colour(k, src[n + y / 2 * (w / 2)..n + c], src[n + c + y / 2 * (w / 2)..n + 2 * c], w) }
+                    p.mixer[0].row(k, src[y * w..(y + 1) * w], mut p.two)
+                    pack_row(kind, p.two, mut p.three, mut out)
                 }
             }
-            let rgb = if resized { p.one.view_of() } else { p.two.view_of() }
-            if p.to.paper == .Plain && p.to.pixels != .Rgb {
-                let channels: u64 = match p.to.pixels { .Gray => 1, .Bgr => 3, _ => 4 }
-                sized(mut p.three, p.to.w * p.to.h * channels)
-                mix_up(p.to.pixels, rgb, mut p.three)
-                out.push_bytes(p.three)
-            } else { out.push_bytes(rgb) }
         }
         .Jpeg => {
             if p.from.depth > 8 {
@@ -448,6 +454,15 @@ priv fn Press.make_plain(mut p: Press, src: [u8], mut out: std.bytes.Bytes) need
             } catch { webp.Bad { why } => fail hand(why) }
         }
     }
+}
+
+/// Keep a row of scratch pixels, even when the output is a full-size RGBA pair.
+priv fn pack_row(k: Pixels, rgb: [u8], mut scratch: Vec<u8>, mut out: std.bytes.Bytes) {
+    if k == .Rgb { out.push_bytes(rgb); return }
+    let channels: u64 = match k { .Gray => 1, .Bgr => 3, _ => 4 }
+    sized(mut scratch, rgb.len() / 3 * channels)
+    mix_up(k, rgb, mut scratch)
+    out.push_bytes(scratch)
 }
 
 priv fn mix_up(k: Pixels, from: [u8], mut to: [u8]) {

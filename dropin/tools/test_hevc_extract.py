@@ -224,6 +224,10 @@ def pixels(src, refs):
     selected = [23, 24, 25, 71, 119]
     for fmt in ("png", "gray", "stack", "rgb24"):
         example(src, fmt, selected, fmt, "160x96")
+    example(src, "native", [0, 1], "stack")
+    full = Path("native/stack.rgba").read_bytes()
+    assert len(full) == 4 * 320 * 192 * 4
+    assert b"odd size" in example(src, "odd", [0], "yuv", "159x96", error=True)
     rgba = Path("stack/stack.rgba").read_bytes()
     assert len(rgba) == len(selected) * 2 * 160 * 96 * 4
     for lens, track in enumerate(refs):
@@ -239,6 +243,14 @@ def pixels(src, refs):
                      ",scale=160:96:flags=bicubic", "-fps_mode", "passthrough", "-pix_fmt", fmt, "-f", "rawvideo", "-")
             scaled = Path(f"{fmt}/track-{track}.{fmt}").read_bytes()
             difference(f"scaled {fmt} {lens}", scaled, ref)
+        # Unscaled output packs one row at a time and reuses the mixer.
+        rgb = native(*args, "-frames:v", "2", "-pix_fmt", "rgb24", "-f", "rawvideo", "-")
+        for j in range(2):
+            size = 320 * 192
+            start = (2*j+lens)*size*4
+            half = full[start:start+size*4]
+            assert half[3::4] == bytes([255]) * size
+            assert all(half[c::4] == rgb[j*size*3+c:(j+1)*size*3:3] for c in range(3))
         scaled_rgb = Path(f"rgb24/track-{track}.rgb24").read_bytes()
         png = f"lens-{lens}.png"
         native("-ss", "1", *args, "-frames:v", "1", "-vf", "scale=160:96", png)
@@ -316,6 +328,12 @@ def boundaries(src, refs):
     for workers in (0, 65):
         assert b"threads" in example(src, "bad", [0], workers=workers, error=True)
     assert not list(Path("bad").iterdir())
+    # A failure opening one output must unwind both crews and leave the
+    # existing file intact, even when both lenses are writing independently.
+    existing = Path("bad/track-2.yuv")
+    existing.write_bytes(b"keep")
+    example(src, "bad", [0, 1], error=True)
+    assert existing.read_bytes() == b"keep"
 
 
 def different_lenses(src):
