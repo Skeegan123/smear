@@ -70,7 +70,9 @@ def check(src, out, full):
     for start, group in itertools.groupby(indices, key=lambda i: max(k for k in keys if k <= i)):
         group = list(group)
         expr = "select=" + "+".join(f"eq(n\\,{i-start})" for i in group)
-        cmd = [*ff, "-ss", f"{times[start]/scale:.6f}", "-i", src]
+        # Keep the seek at or just before the keyframe, never after it.
+        micros = times[start] * 1_000_000 // scale
+        cmd = [*ff, "-ss", f"{micros}us", "-i", src]
         for lens in range(2):
             cmd.extend(["-map", f"0:v:{lens}", "-vf", expr, "-frames:v", len(group), "-pix_fmt", pix,
                         "-fps_mode", "passthrough", "-f", "rawvideo", out / f"ref-{lens}.yuv"])

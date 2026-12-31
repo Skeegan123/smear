@@ -112,11 +112,12 @@ fn open_as_written(path: str) -> (mp4.Movie, mp4.Input) needs { std.sys.Fs } fai
 /// stays at the same picture. Measured with a flash and a beep the times of the standard are the right ones (docs/dropin.md, "Films that were cut before"), but every
 /// time that ffmpeg tells and writes is of the other kind, and -ss, -t and -to count in it.
 fn count_from_pictures(mut m: mp4.Movie, only: Option<u64> = .None) fails { mp4.Bad, Hand } {
-    for t in m.tracks { if !t.edits.is_empty() && t.edits[t.edits.len() - 1].start < 0 { fail hand("a track of the input is put together from several parts") } }
     for i in 0..m.tracks.len() {
         if only is .Some(k) && k != i { continue }
+        let edits = m.tracks[i].edits
+        if !edits.is_empty() && edits[edits.len() - 1].start < 0 { fail hand("a track of the input is put together from several parts") }
         if kind_of(m.tracks[i]) != .Video || mp4.count(m, i) == 0 { continue }
-        let gap = gap_of(m, i)?
+        let gap = gap_of(m, i, only is .Some(_) && m.tracks[i].codec == "hevc")?
         if gap == 0 { continue }
         // The lengths of edits count in the time of the movie, often in whole milliseconds. In finer units the end does not move.
         let (scale, old) = (m.tracks[i].timescale, m.timescale)
@@ -140,16 +141,19 @@ fn count_from_pictures(mut m: mp4.Movie, only: Option<u64> = .None) fails { mp4.
 priv const FINEST: u64 = 10_000_000_000
 
 /// How long after the beginning of the edit list the first picture comes that it shows, in units of the track.
-fn gap_of(m: mp4.Movie, track: u64) -> i64 fails { mp4.Bad } {
+fn gap_of(m: mp4.Movie, track: u64, cut_only: bool = false) -> i64 fails { mp4.Bad } {
     for e in m.tracks[track].edits {
         if e.start < 0 { continue }
         let (first, behind) = (std.i64.MAX, 0u64)
+        let covered = std.i64.MIN
         let walk = mp4.Samples.new(track)
         while behind < BEGINNING && walk.next(m)? is .Some(p) {
             if p.pts >= e.start { first = std.num.min(first, p.pts) }
+            else { covered = std.num.max(covered, p.pts + p.duration.to_i64()) }
             if first == e.start { break }
             if first != std.i64.MAX { behind += 1 }
         }
+        if cut_only && first > covered { return 0 }
         return if first == std.i64.MAX { 0 } else { first - e.start }
     }
     0

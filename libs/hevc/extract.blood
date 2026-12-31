@@ -44,11 +44,12 @@ struct Point { pts: i64, packet: u64, key: bool }
 /// stored after a CRA but shown before it, and needs the preceding group.
 /// Start at the last sync sample in *display* order. End just past the
 /// furthest requested packet in *decode* order, including its references.
-fn Schedule.add(mut s: Schedule, part: mp4.Part, mut points: Vec<Point>, indices: [u64], mut next: u64) fails { Bad } {
+fn Schedule.add(mut s: Schedule, part: mp4.Part, mut points: Vec<Point>, indices: [u64], mut next: u64, covered: i64 = std.i64.MIN) fails { Bad } {
     points.sort_by { a, b => a.pts.cmp(b.pts) }
-    // As in dropin.count_from_pictures, an edit between two pictures
-    // starts with the next whole picture. Preserve any leading pause.
-    let shift = if part.from >= 0 && !points.is_empty() { part.shift + part.from - points[0].pts } else { part.shift }
+    // Snap only the remainder of a picture cut by this edit. Without a
+    // preceding sample covering that interval, even a one-tick delay is
+    // real and must reach check_pair unchanged.
+    let shift = if !points.is_empty() && points[0].pts <= covered { part.shift + part.from - points[0].pts } else { part.shift }
     let base = s.parts.len()
     let first = part.first
     for p in points {
@@ -90,13 +91,18 @@ priv fn schedule(m: mp4.Movie, track: u64, indices: [u64]) -> Schedule fails { B
         // assume an arbitrary inter picture can start an HEVC decoder.
         if !t.has_syncs && part.first < t.present { part.first = 0 }
         let points: Vec<Point> = []
+        let covered = std.i64.MIN
         let walk = mp4.Samples.new(track)
         for i in 0..part.last {
             let .Some(p) = walk.next(m)? else { fail Bad { why: "track $track ends before packet $i" } }
-            if i < part.first || p.pts < part.from || p.pts >= part.to { continue }
+            if i < part.first || p.pts >= part.to { continue }
+            if p.pts < part.from {
+                covered = std.num.max(covered, p.pts + p.duration.to_i64())
+                continue
+            }
             points.push(Point { pts: p.pts, packet: i, key: p.key && (t.has_syncs || i >= t.present) })
         }
-        s.add(part, mut points, indices, mut next)?
+        s.add(part, mut points, indices, mut next, covered)?
     }
     if s.times.is_empty() { fail Bad { why: "track $track has no displayed pictures" } }
     if !indices.is_empty() && next < indices.len() { fail Bad { why: "track $track has no picture ${indices[next]}" } }

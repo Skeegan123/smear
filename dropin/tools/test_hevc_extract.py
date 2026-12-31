@@ -81,6 +81,18 @@ def edit_fixtures(src):
     Path("one-tick.mp4").write_bytes(data)
     struct.pack_into(">II", data, last, count - 1, shift)
     Path("missing-time.mp4").write_bytes(data)
+    # Leave an actual gap before track 2's first sample. Extend the edit
+    # so both tracks retain 120 frames. Rebasing each to its first sample
+    # (as FFmpeg does here) would silently hide the mismatch.
+    for delay in (1, 12000):
+        data = bytearray(original)
+        for i in range(at + 16, last + 8, 8):
+            struct.pack_into(">I", data, i, struct.unpack_from(">I", data, i)[0] + delay)
+        struct.pack_into(">I", data, data.rindex(b"elst") + 12, 5500)
+        Path(f"gap-{delay}.mp4").write_bytes(data)
+    data = bytearray(original)
+    struct.pack_into(">i", data, data.index(b"elst") + 16, -1)
+    Path("empty-first.mp4").write_bytes(data)
     # Damage the first lens's first NAL length. Neither a later GOP nor
     # the other video track should need the damaged bytes.
     first = json.loads(run(PROBE, "-v", "error", "-select_streams", "v:0",
@@ -247,6 +259,13 @@ def boundaries(src, refs):
     raw = ["-frames:v", "1", "-pix_fmt", "yuv420p", "-f", "rawvideo", "-"]
     for flags in ([], ["-map", "0:v"], ["-map", "0:v:0"]):
         assert native("-i", "one.mov", *flags, *raw) == want
+    assert native("-i", "empty-first.mp4", "-map", "0:v:1", *raw) == want
+    for delay in (1, 12000):
+        name = f"gap-{delay}.mp4"
+        assert b"timestamp mismatch" in example(name, "bad", [2], error=True)
+        rows = example(name, f"late-{delay}", [0, 119], which="1")
+        assert [row[2] for row in rows] == [delay, 119000 + delay]
+        assert Path(f"late-{delay}/track-2.yuv").read_bytes() == want + refs[2][-1][1]
     ff("-i", src, "-map", "0", "-c", "copy", "dual.mov")
     for lens, track in enumerate(refs):
         args = ["-i", "dual.mov", "-map", f"0:v:{lens}"]
@@ -283,7 +302,8 @@ def boundaries(src, refs):
                         (src, ["-map", "0:v:0", "-map", "0:v:1"]),
                         (src, ["-map", "0:v:1", "-vf", "hflip"]), ("one.mov", ["-map", "0:v:1"]),
                         ("mixed.mp4", ["-map", "0:v:0"]), ("cut.mp4", ["-map", "0:v:1"]),
-                        ("vfr.mp4", ["-map", "0:v:1"]), (src, ["-map", "0:v:1?"])]:
+                        ("vfr.mp4", ["-map", "0:v:1"]), ("gap-12000.mp4", ["-map", "0:v:1"]),
+                        (src, ["-map", "0:v:1?"])]:
         args = ["-v", "error", "-i", name, *flags, *raw]
         failed = run(SMEAR, *args, env=NATIVE, error=True)
         assert failed.returncode == 127 and not failed.stdout, failed.stderr

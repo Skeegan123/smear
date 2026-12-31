@@ -75,3 +75,16 @@ test "edits can repeat samples but cannot give two pictures the same time" {
     assert s.times == [0, 10, 25, 35] && s.parts.len() == 2
     assert (try s.add(b, mut points, [], mut next)).is_err()
 }
+
+test "only a cut through a picture can move the following picture earlier" {
+    let part = mp4.Part { first: 0, last: 2, from: 24, to: 60, shift: -14 }
+    let points: Vec<Point> = [Point { pts: 30, packet: 1, key: true }]
+    let next: u64 = 0
+    let cut = Schedule { track: 0, scale: 100 }
+    cut.add(part, mut points, [], mut next, 30)?
+    assert cut.times == [10]
+    let late = Schedule { track: 1, scale: 100 }
+    late.add(part, mut points, [], mut next, 29)?
+    assert late.times == [16]
+    assert (try check_pair(cut, late)).is_err()
+}
