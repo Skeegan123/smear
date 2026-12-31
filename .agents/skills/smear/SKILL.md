@@ -37,6 +37,9 @@ SMEAR_SAY=1 smear -i "input.mp4" -vn -c:a copy "audio.m4a"
 # Save a thumbnail at five seconds
 SMEAR_SAY=1 smear -ss 5 -i "input.mp4" -frames:v 1 -q:v 2 "frame.jpg"
 
+# Select the second HEVC video track of an MP4 or MOV, skipping audio
+SMEAR_SAY=1 smear -i "dual.mov" -map 0:v:1 -frames:v 1 -vf scale=384:384 "second.png"
+
 # Resize to 480p, keep the aspect ratio and copy MP4-compatible audio
 SMEAR_SAY=1 smear -i "input.mp4" -vf scale=-2:480 -c:v libx264 -crf 28 -c:a copy "small.mp4"
 ```
@@ -46,6 +49,11 @@ re-encode and verify the first frame. For multiple tracks, select the
 requested streams with `-map`. Use `-map 0` to retain all tracks only when
 the destination container supports them. Check the target codec before
 copying audio into M4A.
+
+For native rawvideo or PNG extraction from several video tracks in MP4
+or MOV, select one HEVC track explicitly with `-map 0:v:0`, `-map 0:v:1`,
+and so on. These numbers count video tracks from zero, including other
+video codecs. Use a single output and check the routing trace.
 
 ## Verify the output
 

@@ -153,6 +153,12 @@ pub struct Press {
     deep_tint: Vec<u8> = []
 }
 
+/// FFmpeg's gray output uses the BT.601 weights. For other matrices,
+/// taking Y alone discards the contribution of the two colour planes.
+pub fn Press.luma_only(p: Press) -> bool {
+    p.to.paper == .Plain && p.to.pixels == .Gray && p.from.space != "bt709" && p.from.space != "bt2020nc"
+}
+
 /// Whether a picture of this kind can become such a file.
 pub fn Press.new(from: Sheet, to: Finish) -> Press fails { Hand } {
     let p = Press { from: Sheet { ..from.clone() }, to: Finish { ..to }, scalers: [], desks: [], png: [], jpeg: [], webp: [] }
@@ -178,7 +184,7 @@ pub fn Press.new(from: Sheet, to: Finish) -> Press fails { Hand } {
                 if to.w % 2 != 0 || to.h % 2 != 0 { fail hand("a JPEG file of an odd size") }
                 let kind: scale.Format = if from.depth > 8 { if from.tall { .Yuv422p10le } else { .Yuv420p10le } } else if from.tall { .Yuv422p } else { .Yuv420p }
                 if resized { p.scalers.push(scale.Scaler.new(kind, (from.w, from.h), (to.w, to.h), to.filter, .Centre)?) }
-            } else if to.paper == .Plain && to.pixels == .Gray {
+            } else if p.luma_only() {
                 if resized { p.scalers.push(scale.Scaler.new(if from.depth > 8 { .Gray10le } else { .Gray }, (from.w, from.h), (to.w, to.h), to.filter, .Left)?) }
             } else if from.rare() {
                 // Two pixels share a colour unless a GIF is made smaller. Rows of colour that are missing are made by the filter: so does ffmpeg with 10 bits.
@@ -351,7 +357,7 @@ priv const JFIF_END: u64 = 20
 priv fn Press.make_plain(mut p: Press, src: [u8], mut out: std.bytes.Bytes) needs { std.tasks.Tasks } fails { Hand } {
     out.clear()
     let resized = !p.scalers.is_empty()
-    if p.to.paper == .Plain && (p.to.pixels == .Own || p.to.pixels == .Gray) {
+    if p.to.paper == .Plain && (p.to.pixels == .Own || p.luma_only()) {
         if p.to.framed { out.push_str(FRAME) }
         let n = p.from.w * p.from.h * (if p.from.depth > 8 { 2 } else { 1 })
         let part = if p.to.pixels == .Own { src } else { src[..n] }
@@ -375,7 +381,7 @@ priv fn Press.make_plain(mut p: Press, src: [u8], mut out: std.bytes.Bytes) need
             } else { out.push_bytes(p.png[0].make(if resized { p.one.view_of() } else { src })) }
         }
         .Raw | .Plain => {
-            if resized { out.push_bytes(p.one) } else {
+            if !resized {
                 let .Some(k) = frames.Matrix.named(p.from.space, if p.from.full { "pc" } else { "tv" }) else { fail hand("colours of the kind ${p.from.space}") }
                 let (w, h) = (p.from.w, p.from.h)
                 let m = frames.Mixer.new(w)
@@ -385,15 +391,14 @@ priv fn Press.make_plain(mut p: Press, src: [u8], mut out: std.bytes.Bytes) need
                     if y % 2 == 0 { m.colour(k, src[n + y / 2 * (w / 2)..n + c], src[n + c + y / 2 * (w / 2)..n + 2 * c], w) }
                     m.row(k, src[y * w..(y + 1) * w], mut p.two[3 * w * y..3 * w * (y + 1)])
                 }
-                out.push_bytes(p.two)
             }
+            let rgb = if resized { p.one.view_of() } else { p.two.view_of() }
             if p.to.paper == .Plain && p.to.pixels != .Rgb {
-                // Three bytes in the order red, green, blue become another order, or four.
-                sized(mut p.three, p.to.w * p.to.h * (if p.to.pixels == .Bgr { 3 } else { 4 }))
-                mix_up(p.to.pixels, out.view_of(), mut p.three)
-                out.clear()
+                let channels: u64 = match p.to.pixels { .Gray => 1, .Bgr => 3, _ => 4 }
+                sized(mut p.three, p.to.w * p.to.h * channels)
+                mix_up(p.to.pixels, rgb, mut p.three)
                 out.push_bytes(p.three)
-            }
+            } else { out.push_bytes(rgb) }
         }
         .Jpeg => {
             if p.from.depth > 8 {
@@ -447,6 +452,13 @@ priv fn Press.make_plain(mut p: Press, src: [u8], mut out: std.bytes.Bytes) need
 
 priv fn mix_up(k: Pixels, from: [u8], mut to: [u8]) {
     let n = from.len() / 3
+    if k == .Gray {
+        for i in 0..n {
+            let y = 19595 * from[3 * i].to_u32() + 38470 * from[3 * i + 1].to_u32() + 7471 * from[3 * i + 2].to_u32()
+            to[i] = ((y + 32768) >> 16).to_u8()
+        }
+        return
+    }
     if k == .Bgr {
         for i in 0..n {
             to[3 * i] = from[3 * i + 2]
@@ -783,7 +795,6 @@ pub fn picture_job(mut c: Command, w: Wish, place: str, mut what: str, mut batch
     if c.outputs[0].take("update", "") is .Some(u) { if u != "1" || many { fail hand("-update $u") } }
     for k in ["an", "sn", "dn"] { let _ = c.outputs[0].take(k, "") }
     let maps = c.outputs[0].take_all("map")
-    if maps.len() > 1 || (maps.len() == 1 && maps[0] != "0:v" && maps[0] != "0:v:0") { fail hand("-map ${maps[0]} for pictures") }
     let most: Option<u64> = if c.outputs[0].take_for("frames", "v") is .Some(n) { .Some(whole_of(n, "the number of pictures")?) } else { .None }
     if most == .Some(0) || (!many && (most ?? 1) != 1) { fail hand("several pictures go into one file") }
     let f = if c.outputs[0].take_for("filter", "v") is .Some(v) { Filters.read(v)? } else { Filters {} }
@@ -808,11 +819,12 @@ pub fn picture_job(mut c: Command, w: Wish, place: str, mut what: str, mut batch
         let n: u64 = 1
         let grabbed = c.inputs[0].asks("f") == "x11grab"
         let kind: Container = if grabbed { .Other } else { container_of(c.inputs[0].name)? }
+        let video = picture_map(maps, paper == .Png && kind == .Movie)?
         if kind == .Movie || kind == .Matroska {
             if paper == .Webp { fail hand("a picture of a film becomes a WebP file") }
             if !many && most is .None { fail hand("a whole film goes into one picture") }
             if paper == .Jpeg && q is .None && many { fail hand("the quality of many JPEG files follows from a bit rate") }
-            let Opened { movie, input, track, page: ready, number, step, others } = look_at_film(c.inputs[0].name, pulse.m.info, .Some(Request { w, job: if paper == .Png { "png" } else { "jpeg" }, most }))?
+            let Opened { movie, input, track, page: ready, number, step, others } = look_at_film(c.inputs[0].name, pulse.m.info, .Some(Request { w, job: if paper == .Png { "png" } else { "jpeg" }, most }), video)?
             if part.seek is .Some(_) && part.skip is .Some(_) { fail hand("-ss is given for the input and for the output") }
             if paper == .Jpeg && q is .None { to.q = 0 }
             if c.leftover() is .Some(z) { fail hand("$z is not used for pictures here") }

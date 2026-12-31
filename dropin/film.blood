@@ -26,22 +26,42 @@ pub struct Film {
     pub shift: i64
 }
 
-/// The headers of a film, and the number of its one track of pictures. The tables with the packets are not read yet.
+/// Only a single explicit video ordinal can disambiguate several tracks.
+/// The other picture commands keep their old single-stream subset.
+fn picture_map(maps: Vec<str>, indexed: bool) -> Option<u64> fails { Hand } {
+    if maps.is_empty() { return .None }
+    if maps.len() != 1 { fail hand("several -map options for pictures") }
+    let s = maps[0]
+    if s == "0:v" || (!indexed && s == "0:v:0") { return .None }
+    if indexed && s.starts_with("0:v:") {
+        let n = whole_of(s[4..], "the video stream in -map")?
+        if s == "0:v:$n" { return .Some(n) }
+    }
+    fail hand("-map $s for pictures")
+}
+
+/// The headers of a film, and the absolute index of its chosen video track.
 /// `told` says that a text about the input will be wanted.
-pub fn look_at_film(path: str, told: bool, r: Option<Request>) -> Opened needs { std.sys.Fs } fails { Hand } {
+pub fn look_at_film(path: str, told: bool, r: Option<Request>, video: Option<u64> = .None) -> Opened needs { std.sys.Fs } fails { Hand } {
     if container_of(path)? == .Matroska {
+        if (video ?? 0) != 0 { fail hand("video stream selection in Matroska") }
         let x = open_matroska(path, told, r)?
         let _ = Coded.of(x.movie.tracks[0].codec)?
         return x
     }
-    let (m, input) = open_movie(path)?
-    let found: Option<u64> = .None
-    for i in 0..m.tracks.len() {
-        if kind_of(m.tracks[i]) != .Video { continue }
-        if found is .Some(_) { fail hand("$path has several tracks of pictures") }
-        found = .Some(i)
+    let (m, input) = open_as_written(path)?
+    let videos = [i for i in 0..m.tracks.len() if kind_of(m.tracks[i]) == .Video]
+    if videos.is_empty() { fail hand("$path has no pictures") }
+    let k = if videos.len() == 1 && (video ?? 0) == 0 { videos[0] } else {
+        let .Some(n) = video else { fail hand("$path has several tracks of pictures") }
+        hevc.video_track(m, n) catch { hevc.Bad { why } => fail hand(why) }
     }
-    let .Some(k) = found else { fail hand("$path has no pictures") }
+    // Only the selected track needs an adjusted edit. Multiplying the
+    // movie time scale once per lens can exceed the edit precision limit.
+    count_from_pictures(mut m, .Some(k)) catch {
+        mp4.Bad { why } => fail hand("$path: $why")
+        _ => ?
+    }
     if tags_of_movie(m).cover { fail hand("$path has a cover") }
     check_movie(m, [k], false)?
     let codec = Coded.of(m.tracks[k].codec)?
@@ -69,7 +89,8 @@ pub fn Film.open(path: str, move m: mp4.Movie, k: u64, told: u64, others: u64) -
         Hand { why } => fail hand(why)
     }
     // The order of the times is what counts for steps.
-    let times: Vec<i64> = [q.pts for q in l.packets]
+    let hevc = m.tracks[k].codec == "hevc"
+    let times: Vec<i64> = [q.pts for q in l.packets if !hevc || q.pts < l.until]
     times.sort()
     let step: Option<(u64, u64)> = .None
     if times.len() > 1 {
@@ -98,6 +119,7 @@ pub fn Film.open(path: str, move m: mp4.Movie, k: u64, told: u64, others: u64) -
         end = std.num.max(end, q.pts + q.duration.to_i64() + l.shift)
         bytes += q.size
     }
+    if hevc { end = std.num.min(end, l.until + l.shift) }
     Film { movie: move m, track: k, frame_bytes: bytes / std.num.max(1, l.packets.len()), sheet: move sheet, looks: move looks, step, scale: l.scale, end, shift: l.shift, shown: told > 0, sounding: others > 0 }
 }
 
@@ -169,11 +191,14 @@ fn Film.first_from(f: Film, want: i64) -> i64 fails { Hand } {
 }
 
 /// What the pictures of a track are like in memory. `place` is where its first packet lies.
-priv fn sheet_of(path: str, m: mp4.Movie, k: u64, place: u64) -> (Sheet, Looks) needs { std.sys.Fs } fails { mp4.Bad, Hand } {
+pub fn sheet_of(path: str, m: mp4.Movie, k: u64, place: u64) -> (Sheet, Looks) needs { std.sys.Fs } fails { mp4.Bad, Hand } {
+    if k >= m.tracks.len() { fail hand("$path has no track $k") }
     if turn_of(m, m.tracks[k])? != "" { fail hand("the pictures of $path are turned") }
-    let (fd, _) = open_plain(path)?
-    defer std.sys.Fs.close_quiet(move fd)
-    let start = if m.tracks[k].codec == "vp9" { piece(fd, place, 64)?.view_of().to_vec() } else { Vec<u8>.new() }
+    let start = if m.tracks[k].codec == "vp9" {
+        let (fd, _) = open_plain(path)?
+        defer std.sys.Fs.close_quiet(move fd)
+        piece(fd, place, 64)?.view_of().to_vec()
+    } else { Vec<u8>.new() }
     let (x, pixel, _) = looks_of_track(m, k, start)?
     let (across, down) = pixel ?? (x.across, x.down)
     if across != down && across != 0 { fail hand("the pixels of $path are not square") }
@@ -283,7 +308,13 @@ priv fn Film.run(f: Film, input: mp4.Input, w: Wanted, quick: bool, front: str, 
     let from = ticks(w.from.to_i64(), f.scale)?
     let first: u64 = 0
     for i in 0..l.packets.len() { if l.packets[i].key && l.packets[i].pts + l.shift <= from { first = i } }
-    let zero = l.numbers + first
+    let t = f.movie.tracks[f.track]
+    // An absent stss in an ordinary MP4 marks every packet as a key.
+    // Only the beginning is safe without inspecting the bitstream.
+    let unindexed = t.codec == "hevc" && !t.has_syncs && t.fragment_samples == 0 && !f.shown
+    if unindexed && net.is_address(input.path) && l.numbers > 0 { fail hand("a remote HEVC edit without a sync table") }
+    if unindexed { first = 0 }
+    let zero = if unindexed { 0 } else { l.numbers + first }
     // Of a film on a server only what is needed is brought, into a local file with holes. Behind it the film ends.
     let last = l.packets.len()
     let near: Option<Partly> = .None
@@ -328,8 +359,7 @@ priv fn Film.run(f: Film, input: mp4.Input, w: Wanted, quick: bool, front: str, 
     // A list with one entry: the film goes out of it and back for every picture.
     let eyes = Vec.new_linear<Eyes>()
     eyes.push_linear(move v)
-    // The other decoders count from the start of the part.
-    let late = if coded == .H264 { 0i64 } else { from }
+    let late = if coded == .H264 || coded == .Hevc { 0i64 } else { from }
     let queue = std.sync.Channel<Order>.new(WAITING)
     let trouble = std.sync.Mutex.new("")
     // One for each order that can be under way: it opens when the order before is written.
@@ -392,17 +422,20 @@ fn stage_picture(path: str, data: [u8]) needs { std.sys.Fs } fails { std.sys.IoE
 priv fn print_orders(crew: Crew, queue: std.sync.Channel<Order>, s: Sheet, to: Finish, folder: str, lead: u64, door: Option<Door>, turns: Vec<std.sync.Semaphore>, trouble: std.sync.Mutex<str>) needs { std.sys.Fs, std.tasks.Tasks, dropin.system.Kernel } {
     let r = try {
         let press = Press.new(s, to)?
+        let plain = to.paper == .Plain && to.pixels == .Own && !to.framed && to.w == s.w && to.h == s.h
         let (raw, out) = (std.bytes.Bytes.new(), std.bytes.Bytes.new())
         loop {
             let got = try queue.recv()
             let o = match move got { .Ok(o) => move o, .Err(_) => break }
             let Order { first, count, frame, turn, front } = move o
-            raw.clear()
             let fits = frame.form() == (s.w, s.h, s.depth, s.tall)
-            if fits { frame.write(mut raw) }
+            if fits {
+                if plain { out.clear(); frame.write(mut out) }
+                else { raw.clear(); frame.write(mut raw) }
+            }
             crew.give_back(move frame)
             if !fits { fail hand("the pictures change their size") }
-            press.make(raw.view_of(), mut out)?
+            if !plain { press.make(raw.view_of(), mut out)? }
             if door is .Some(x) {
                 let (mine, next) = (turn % TURNS, (turn + 1) % TURNS)
                 turns[mine].acquire(1)

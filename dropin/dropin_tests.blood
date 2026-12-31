@@ -816,3 +816,16 @@ test "legacy WebM preserves the Opus trim when rebasing a separate audio input" 
     assert audio.blocks[0].time == 7 && audio.blocks[1].time == 28 && audio.end == 48
     assert audio.delay == 6_500_000 && audio.padding == 5_000_000
 }
+
+test "only a single indexed picture map selects among several video tracks" {
+    assert picture_map([], true)? is .None
+    assert picture_map(["0:v"], true)? is .None
+    assert picture_map(["0:v:0"], true)? == .Some(0)
+    assert picture_map(["0:v:1"], true)? == .Some(1)
+    assert picture_map(["0:v:0"], false)? is .None
+    assert (try picture_map(["0:v:1"], false)).is_err()
+    assert (try picture_map(["0:v:0", "0:v:1"], true)).is_err()
+    for s in ["0:1", "0:a:0", "1:v:1", "0:v:", "0:v:1?", "0:v:1:0", "0:v:-1", "0:v:00"] {
+        assert (try picture_map([s.clone()], true)).is_err()
+    }
+}

@@ -22,6 +22,10 @@ pub struct Units {
     priv parts: Vec<mp4.Part> = []
     priv part: u64 = 0
     priv sample: u64 = 0
+    /// An explicit seek must not silently skip to a later key picture
+    /// if the sync table points at a dependent or empty sample.
+    priv verify_start: bool = false
+    priv need_key: bool = false
 }
 
 /// How a picture of a movie is presented: not at all, or at a time that counts in units of the track's time scale.
@@ -60,7 +64,28 @@ pub fn Units.plain(d: [u8]) -> Units fails { Bad } {
     Units { at: zeros + 1, start: zeros + 1, end: d.len(), samples: mp4.Samples.new(0) }
 }
 
-/// The units of the first HEVC track of a movie.
+/// The absolute track index for a video ordinal, as in -map 0:v:N.
+/// Other video codecs count too. Never skip one to find an HEVC track.
+pub fn video_track(m: mp4.Movie, ordinal: u64) -> u64 fails { Bad } {
+    let n: u64 = 0
+    for i in 0..m.tracks.len() {
+        if m.tracks[i].handler != mp4.VIDEO { continue }
+        if n == ordinal {
+            check_track(m, i)?
+            return i
+        }
+        n += 1
+    }
+    fail Bad { why: "there is no video stream 0:v:$ordinal" }
+}
+
+fn check_track(m: mp4.Movie, track: u64) fails { Bad } {
+    if track >= m.tracks.len() { fail Bad { why: "there is no track $track" } }
+    let t = m.tracks[track]
+    if t.handler != mp4.VIDEO || t.codec != "hevc" { fail Bad { why: "track $track is not HEVC video" } }
+}
+
+/// The units of the first HEVC track of a movie. Use [[Units.of_track]] for an explicit choice.
 pub fn Units.of(move movie: mp4.Movie, keys_only: bool) -> Units fails { Bad } {
     let found: Option<u64> = .None
     let other: str = ""
@@ -76,16 +101,42 @@ pub fn Units.of(move movie: mp4.Movie, keys_only: bool) -> Units fails { Bad } {
         if other.is_empty() { fail Bad { why: "the file has no video" } }
         fail Bad { why: "the video in this file is $other, not HEVC" }
     }
-    let plan = mp4.plan(movie, t) catch { mp4.Bad { why } => fail Bad { why } }
+    Units.of_track(move movie, t, keys_only)?
+}
+
+/// The units of one HEVC track, by absolute index into movie.tracks.
+pub fn Units.of_track(move movie: mp4.Movie, track: u64, keys_only: bool) -> Units fails { Bad } {
+    check_track(movie, track)?
+    let plan = mp4.plan(movie, track) catch { mp4.Bad { why } => fail Bad { why } }
     let mp4.Plan { parts, .. } = move plan
-    Units { movie: .Some(move movie), samples: mp4.Samples.new(t), track: t, keys_only, parts: move parts }
+    Units { movie: .Some(move movie), samples: mp4.Samples.new(track), track, keys_only, parts: move parts }
+}
+
+/// The packets and presentation times of chosen parts. Each starts at a random access picture.
+pub fn Units.of_parts(move movie: mp4.Movie, track: u64, move parts: Vec<mp4.Part>) -> Units fails { Bad } {
+    check_track(movie, track)?
+    if parts.is_empty() { fail Bad { why: "no parts of track $track" } }
+    // With no ctts, DTS is also PTS. A partial ctts is different: the
+    // absent offsets cannot be inferred, even when both tracks lack them.
+    let t = movie.tracks[track]
+    if t.shifts.count > 0 {
+        let n: u64 = 0
+        for i in 0..t.shifts.count { n += std.bytes.load_u32_be(movie.head.view_of(), t.shifts.at + 8 * i).to_u64() }
+        if n != t.samples { fail Bad { why: "track $track has $n composition offsets for ${t.samples} samples" } }
+    }
+    for part in parts {
+        if part.first >= part.last || part.last > mp4.count(movie, track) || part.from >= part.to || part.shift < -mp4.TIME_LIMIT || part.shift > mp4.TIME_LIMIT {
+            fail Bad { why: "invalid packet or time range for track $track" }
+        }
+    }
+    Units { movie: .Some(move movie), samples: mp4.Samples.new(track), track, parts: move parts, verify_start: true }
 }
 
 /// The same units from the start of the file.
 pub fn Units.again(u: Units) -> Units {
     Units {
         at: u.start, start: u.start, end: if u.movie is .Some(_) { 0 } else { u.end }, movie: u.movie.clone(),
-        samples: mp4.Samples.new(u.track), track: u.track, keys_only: u.keys_only, parts: u.parts.clone(),
+        samples: mp4.Samples.new(u.track), track: u.track, keys_only: u.keys_only, parts: u.parts.clone(), verify_start: u.verify_start,
     }
 }
 
@@ -133,20 +184,27 @@ pub fn Units.feed_plain(mut u: Units, d: [u8], mut p: Planner, most: u64) -> boo
 pub fn Units.feed_samples(mut u: Units, d: [u8], m: mp4.Movie, mut p: Planner, most: u64) -> bool fails { Bad } {
     while p.jobs.len() < most {
         while u.at >= u.end {
+            if u.need_key { fail Bad { why: "no random access picture at the start of part ${u.part} in track ${u.track}" } }
             if u.part >= u.parts.len() { return false }
             let part = u.parts[u.part]
             if u.sample >= part.last {
                 // Every part begins anew at its own key frame.
                 p.cut()?
                 u.part += 1
-                u.samples = mp4.Samples.new(u.track)
-                u.sample = 0
+                if u.verify_start { u.entry = NO_ENTRY }
+                // For forward seeks keep walking the compact sample tables. Only a
+                // repeated or overlapping edit needs to start at the beginning again.
+                if u.part < u.parts.len() && u.parts[u.part].first < u.sample {
+                    u.samples = mp4.Samples.new(u.track)
+                    u.sample = 0
+                }
                 continue
             }
             let next = u.samples.next(m) catch { mp4.Bad { why } => fail Bad { why } }
             let .Some(s) = next else { return false }
             u.sample += 1
             if u.sample <= part.first || (u.keys_only && !s.key) { continue }
+            u.need_key = u.verify_start && u.sample == part.first + 1
             p.moment = Moment { hidden: part.hides(s), time: .Some(s.pts + part.shift) }
             if s.pos > d.len() || s.size > d.len() - s.pos { fail Bad { why: "the file ends inside a picture" } }
             if u.entry != s.entry {
@@ -165,6 +223,11 @@ pub fn Units.feed_samples(mut u: Units, d: [u8], m: mp4.Movie, mut p: Planner, m
         let from = u.at + u.width
         if len > u.end - from { fail Bad { why: "a unit is longer than its picture's data" } }
         u.at = from + len
+        if u.need_key && len >= 2 && unit_kind(d[from..from + len]) < 32 {
+            let kind = unit_kind(d[from..from + len])
+            if kind < 16 || kind > 21 { fail Bad { why: "track ${u.track} does not start with a random access picture at packet ${u.sample - 1}" } }
+            u.need_key = false
+        }
         p.take(d[from..from + len], from)?
     }
     true

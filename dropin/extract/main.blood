@@ -1,0 +1,120 @@
+/// A small caller of hevc.extract. Only the drop-in binary routes commands
+/// to FFmpeg. This example always decodes in Blood or exits with an error.
+namespace dropin.extract
+
+priv const USAGE: str = "smear-extract INPUT N|pair all|I,J,... yuv|crc32|rgb24|gray|png|stack native|WxH THREADS DIRECTORY"
+
+pub fn main() -> u8 {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        try {
+            run(std.os.args())?
+            0
+        } catch {
+            dropin.Hand { why } | hevc.Bad { why } | mp4.Bad { why } => {
+                std.sys.Stdio.eprintln("smear-extract: $why")
+                1
+            }
+            std.sys.IoError { path, kind } => {
+                std.sys.Stdio.eprintln("smear-extract: $path: $kind")
+                1
+            }
+        }
+    }
+}
+
+priv fn fresh(path: str) -> std.os.Fd needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.open_mode_os(std.path.OsPath.from_str(path), .CreateNew, 0o600)?
+}
+
+/// Keep one small buffer instead of a second full-sized copy of a raw picture.
+priv fn yuv(f: hevc.Frame, fd: std.os.Fd, checksum: bool, mut buf: std.bytes.Bytes) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let n = f.pieces()
+    let crc: u32 = 0
+    buf.clear()
+    for i in 0..n {
+        f.write_piece(i, mut buf)
+        if buf.len() >= 262144 || i + 1 == n {
+            if checksum { crc = std.hash.crc32_from(crc, buf.view_of()) } else { std.sys.Fs.write_all(fd, buf)? }
+            buf.clear()
+        }
+    }
+    if checksum { std.sys.Fs.write_all(fd, std.bytes.of_str("$crc\n"))? }
+}
+
+priv fn run(args: Vec<str>) needs { std.sys.Fs, std.sys.Stdio, std.tasks.Tasks } fails { std.sys.IoError, hevc.Bad, mp4.Bad, dropin.Hand } {
+    if args.len() != 7 { fail dropin.hand(USAGE) }
+    let path = args[0].clone()
+    let which = args[1].clone()
+    let selected = args[2].clone()
+    let form = args[3].clone()
+    let size = args[4].clone()
+    let folder = args[6].clone()
+    let threads = dropin.whole_of(args[5], "threads per track")?
+    let indices: Vec<u64> = []
+    if selected != "all" {
+        for word in selected.split(",") { indices.push(dropin.whole_of(word, "display index")?) }
+        if indices.is_empty() { fail dropin.hand(USAGE) }
+    }
+    let fd = std.sys.Fs.open(path, .Read)?
+    defer std.sys.Fs.close_quiet(move fd)
+    let m = mp4.Movie.read(fd)?
+    let map = std.sys.Fs.mmap_ro_fd(fd)?
+    defer std.ReadMap.close(move map) ?? ()
+    let tracks: Vec<u64> = if which == "pair" { [hevc.video_track(m, 0)?, hevc.video_track(m, 1)?] }
+        else { [hevc.video_track(m, dropin.whole_of(which, "video ordinal")?)?] }
+    let stack = form == "stack"
+    if stack && tracks.len() != 2 { fail dropin.hand("stack needs a pair") }
+    let pixels: dropin.Pixels = match form {
+        "png" | "yuv" | "crc32" => .Own, "rgb24" => .Rgb, "gray" => .Gray, "stack" => .Rgba,
+        _ => fail dropin.hand(USAGE),
+    }
+    let sheets: Vec<dropin.Sheet> = []
+    let presses: Vec<dropin.Press> = []
+    if form == "crc32" && size != "native" { fail dropin.hand("checksums use native YUV") }
+    let raw = (form == "yuv" || form == "crc32") && size == "native"
+    if !raw {
+        for k in tracks {
+            let (s, _) = dropin.sheet_of(path, m, k, 0)?
+            let (w, h) = if size == "native" { (s.w, s.h) } else {
+                let fields = size.split("x")
+                if fields.len() != 2 { fail dropin.hand(USAGE) }
+                (dropin.whole_of(fields[0], "width")?, dropin.whole_of(fields[1], "height")?)
+            }
+            if stack && !sheets.is_empty() && size == "native" && (sheets[0].w != w || sheets[0].h != h) { fail dropin.hand("give a common size for the two pictures") }
+            let to = dropin.Finish { paper: if form == "png" { .Png } else { .Plain }, pixels, w, h, pixel: dropin.new_pixel(s.pixel, s.w, s.h, w, h) }
+            presses.push(dropin.Press.new(s, to)?)
+            sheets.push(move s)
+        }
+    }
+    let files = Vec.new_linear<std.os.Fd>()
+    defer files.drain_with { move f => std.sys.Fs.close_quiet(move f) }
+    let buf = std.bytes.Bytes.new()
+    let out = std.bytes.Bytes.new()
+    std.sys.Stdio.write_out(b"index,track,pts,timescale,width,height,depth\n")?
+    hevc.extract(m, map.view_of(), tracks, indices, threads) { clocks, pictures =>
+        for k in 0..clocks.len() {
+            let c = clocks[k]
+            let f: view hevc.Frame = pictures[k]
+            let slot = if stack { 0u64 } else { k }
+            if form != "png" && files.len() == slot {
+                let name = if stack { "stack.rgba" } else { "track-${c.track}.$form" }
+                files.push_linear(fresh("$folder/$name")?)
+            }
+            if raw { yuv(f, files[slot], form == "crc32", mut buf)? } else {
+                let s = sheets[k]
+                if f.width != s.w || f.height != s.h || f.depth != s.depth || f.chroma_depth != s.depth { fail dropin.hand("the picture format changed") }
+                buf.clear()
+                if presses[k].luma_only() { for j in 0..f.pieces() / 3 { f.write_piece(j, mut buf) } } else { f.write(mut buf) }
+                presses[k].make(buf.view_of(), mut out)?
+                if form == "png" {
+                    let image = fresh("$folder/track-${c.track}-${c.index}.png")?
+                    defer std.sys.Fs.close(move image)?
+                    std.sys.Fs.write_all(image, out)?
+                } else { std.sys.Fs.write_all(files[slot], out)? }
+            }
+            let row = "${c.index},${c.track},${c.pts},${c.timescale},${f.width},${f.height},${f.depth}\n"
+            std.sys.Stdio.write_out(std.bytes.of_str(row))?
+        }
+    }?
+    while (try files.pop_linear()).ok() is .Some(f) { std.sys.Fs.close(move f)? }
+}

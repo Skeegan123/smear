@@ -1,0 +1,77 @@
+namespace hevc
+
+priv fn tracks_for_test() -> mp4.Movie {
+    let audio = mp4.Track { handler: mp4.AUDIO, codec: "aac", timescale: 48000 }
+    mp4.Movie { size: 0, brand: 0, head: std.bytes.Bytes.new(), tracks: [
+        audio.clone(),
+        mp4.Track { handler: mp4.VIDEO, codec: "h264", timescale: 90000 },
+        move audio,
+        mp4.Track { handler: mp4.VIDEO, codec: "hevc", timescale: 24000 },
+        mp4.Track { handler: mp4.VIDEO, codec: "hevc", timescale: 30000 },
+    ] }
+}
+
+test "video ordinals count all video codecs and skip audio" {
+    let m = tracks_for_test()
+    assert (try video_track(m, 0)).is_err()
+    assert video_track(m, 1)? == 3
+    assert video_track(m, 2)? == 4
+    assert (try video_track(m, 3)).is_err()
+    assert Units.of(m.clone(), false)?.timescale() == .Some(24000)
+    let u = Units.of_track(m.clone(), 4, false)?
+    assert u.timescale() == .Some(30000) && u.again().timescale() == .Some(30000)
+    for i in [0u64, 1, 2, 5, std.u64.MAX] {
+        assert (try Units.of_track(m.clone(), i, false)).is_err()
+        assert (try Units.of_parts(m.clone(), i, [])).is_err()
+    }
+    let outside = mp4.Part { first: 0, last: 1, shift: 0, from: 0, to: 1 }
+    assert (try Units.of_parts(move m, 4, [outside])).is_err()
+}
+
+test "pairing checks counts and exact rational times including pauses" {
+    let a = Schedule { track: 1, scale: 24000, times: [-1001, 0, 1001, 12000] }
+    let b = Schedule { track: 3, scale: 48000, times: [-2002, 0, 2002, 24000] }
+    check_pair(a, b)?
+    b.times[2] += 1
+    assert (try check_pair(a, b)).is_err()
+    b.times = [-2002, 0, 2002]
+    assert (try check_pair(a, b)).is_err()
+    let x = Clock { track: 0, index: 1, pts: 600_000_000_000_000_000, timescale: 30000 }
+    let y = Clock { track: 1, index: 1, pts: 480_000_000_000_000_000, timescale: 24000 }
+    assert x.same_time(y)
+    y.pts += 1
+    assert !x.same_time(y)
+    y.timescale = 0
+    assert !x.same_time(y)
+}
+
+test "a B picture stored after an open GOP needs the preceding sync sample" {
+    let part = mp4.Part { first: 0, last: 9, from: 0, to: 90, shift: 100 }
+    // Packet 4 is a CRA shown after packet 5. The next request starts a
+    // separate run at packet 7. The preceding run ends after packet 5.
+    let order = [0i64, 30, 10, 20, 50, 40, 60, 70, 80]
+    let points: Vec<Point> = [Point { pts: order[i], packet: i, key: i == 0 || i == 4 || i == 7 } for i in 0..9u64]
+    let s = Schedule { track: 2, scale: 1000 }
+    let next: u64 = 0
+    s.add(part, mut points, [4, 5, 8], mut next)?
+    assert s.times == [100, 110, 120, 130, 140, 150, 160, 170, 180] && next == 3
+    assert s.parts.len() == 2
+    assert s.parts[0].first == 0 && s.parts[0].last == 6 && s.parts[0].from == 40
+    assert s.parts[1].first == 7 && s.parts[1].last == 9 && s.parts[1].from == 80
+    let late = Schedule { track: 2, scale: 1000 }
+    next = 0
+    late.add(part, mut points, [5], mut next)?
+    assert late.parts.len() == 1 && late.parts[0].first == 4 && late.parts[0].last == 5
+}
+
+test "edits can repeat samples but cannot give two pictures the same time" {
+    let a = mp4.Part { first: 2, last: 4, from: 10, to: 30, shift: -10 }
+    let points: Vec<Point> = [Point { pts: 10, packet: 2, key: true }, Point { pts: 20, packet: 3, key: false }]
+    let s = Schedule { track: 0, scale: 100 }
+    let next: u64 = 0
+    s.add(a, mut points, [], mut next)?
+    let b = mp4.Part { shift: 15, ..a }
+    s.add(b, mut points, [], mut next)?
+    assert s.times == [0, 10, 25, 35] && s.parts.len() == 2
+    assert (try s.add(b, mut points, [], mut next)).is_err()
+}

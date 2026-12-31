@@ -154,14 +154,18 @@ pub fn Video.close(move v: Video, c: Crew) {
 /// How many units of time a second has, when the file is a movie.
 pub fn Video.timescale(v: Video) -> Option<u64> { v.units.timescale() }
 
+fn Video.fill(mut v: Video, c: Crew, data: [u8]) fails { Bad } {
+    // Enough work for all threads, but only so many pictures that their number stays small.
+    let ahead = if v.threads == 1 { 1 } else { 2 * v.threads + 1 }
+    while !v.over && v.flying < ahead && v.slices < MOST_SLICES && v.flying + v.ready.len() < ahead + v.planner.buffer { v.plan(c, data)? }
+}
+
 /// The next picture in the order of showing. `data` is the whole file, the same in every call.
 pub fn Video.next(mut v: Video, c: Crew, data: [u8]) -> Option<Frame> fails { Bad } {
     loop {
         while c.done.try_recv().ok() is .Some(d) { v.take(move d) }
         v.drop_hidden(c)
-        // Enough work for all threads, but only so many pictures that their number stays small.
-        let ahead = if v.threads == 1 { 1 } else { 2 * v.threads + 1 }
-        while !v.over && v.flying < ahead && v.slices < MOST_SLICES && v.flying + v.ready.len() < ahead + v.planner.buffer { v.plan(c, data)? }
+        v.fill(c, data)?
         if v.given == v.planner.shown.len() {
             if !v.over && v.slices < MOST_SLICES {
                 v.plan(c, data)?

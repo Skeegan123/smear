@@ -27,6 +27,33 @@ The default policy prefers FFmpeg for some encodes, including MP3 and Opus.
 Encoder names select compatible options. Different encoders can produce
 different files and quality at the same settings.
 
+## Select one HEVC track
+
+For a local MP4 or MOV with several video tracks, give a single explicit
+video ordinal for one rawvideo output or one PNG output (including a sequence).
+The first two video streams are `0:v:0` and `0:v:1`. In a file ordered
+HEVC, AAC, HEVC, those are absolute tracks 0 and 2. Other video codecs count
+toward the ordinal. The selected track must itself be supported HEVC.
+
+```sh
+SMEAR_SAY=1 smear -v error -i dual.mp4 -map 0:v:0 -f rawvideo first.yuv
+SMEAR_SAY=1 smear -v error -i dual.mov -map 0:v:1 -frames:v 1 -vf scale=384:384 second.png
+SMEAR_SAY=1 smear -v error -ss 2 -i dual.mp4 -map 0:v:1 -frames:v 1 -pix_fmt rgb24 -f rawvideo second.rgb
+```
+
+Omit `-pix_fmt` to keep the native YUV samples, including their range and
+depth. `rgb24`, `gray` and `rgba` use the existing picture converter.
+For full-range `yuvj420p`, requesting `yuv420p` asks for a range conversion
+and can route to FFmpeg. Scaled pixels can differ by rounding and filtering.
+
+The normal single-video defaults still apply. On multi-video input, implicit
+selection, `-map 0:v`, several maps, other stream specifiers and unsupported
+filters still take the fallback route. Existing timing checks apply too,
+including uneven frame times without a rate filter, later starts and ambiguous
+input seeks around open groups of pictures. Use the [HEVC library and
+example](hevc.md#indexed-extraction) for exact display indices, original
+clocks, paired output or vertically stacked previews.
+
 ## HTTPS on Linux
 
 The Linux archive includes `smear-tls`. For a source build, install the

@@ -67,19 +67,22 @@ pub fn Crew.give_back(c: Crew, move s: Shot) {
     match move s { .A(f) => c.a[0].give_back(move f), .B(f) => c.b[0].give_back(move f), .C(f) => c.c[0].give_back(move f), .D(f) => c.d[0].give_back(move f) }
 }
 
-/// Opens one part of a track. `part` is as in h264.Units.of_parts: the packets to read, and the times to show. The others follow an edit list, so the part becomes one; what they tell as times
-/// counts from its start, and [[Eyes.next]] turns that round.
+/// H.264 and HEVC take the packet range and presentation clock directly.
+/// VP9 and AV1 read an edit list and count from the start of the part.
 pub fn Eyes.of(c: Coded, m: mp4.Movie, track: u64, part: mp4.Part, threads: u64, quick: bool) -> Eyes fails { Hand } {
     if c == .H264 {
         let units = h264.Units.of_parts(m.clone(), track, [part])
         return .A(h264.Video.new(move units, h264.Options { threads, smoothing: if quick { .Referred } else { .Everywhere }, all_forms: true }))
+    }
+    if c == .Hevc {
+        let units = hevc.Units.of_parts(m.clone(), track, [part]) catch { hevc.Bad { why } => fail hand(why) }
+        return .B(hevc.Video.new(move units, hevc.Options { threads }))
     }
     let own = m.clone()
     own.timescale = own.tracks[track].timescale
     // Behind it comes a pause, so that the last picture is not taken for open.
     own.tracks[track].edits = [mp4.Edit { length: (part.to - part.from).to_u64(), start: part.from, rate: 0x10000 }, mp4.Edit { length: 1, start: -1, rate: 0x10000 }]
     match c {
-        .Hevc => .B(hevc.Video.new(hevc.Units.of(move own, false) catch { hevc.Bad { why } => fail hand(why) }, hevc.Options { threads }))
         .Vp9 => .C(vp9.Video.new(vp9.Packets.of_movie(own) catch { vp9.Bad { why } => fail hand(why) }, vp9.Options { threads }))
         _ => .D(av1.Video.new(av1.Units.of(move own) catch { av1.Bad { why } => fail hand(why) }, av1.Options { threads }))
     }

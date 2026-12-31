@@ -22,3 +22,161 @@ bbhevc decode IN.mp4 [--frames N] [--keyframes] [--threads N] -o OUT      (- is 
 IN is an MP4 or MOV file, of which the edit list is respected, or a stream with start codes. With 8 bits the output is yuv420p, with 10 bits yuv420p10le, cropped as the stream says. When either luma or chroma has more than 8 bits, both take two bytes a sample and keep their own depth.
 
 Other packages get pictures one after the other from `hevc.Video.next`; the head of `libs/hevc/decoder.blood` shows how. The output never depends on the number of threads.
+
+## Indexed extraction
+
+Use [`hevc.extract`](../libs/hevc/extract.blood) with **one or two absolute
+track indices** in file order. Resolve a zero-based video ordinal with
+`hevc.video_track(movie, ordinal)`. This counts all video codecs and skips
+nonvideo tracks. The call fails on a missing track or a different codec.
+In an HEVC/AAC/HEVC file the two ordinals resolve to 0 and 2. No remux or
+external program is involved. A pair stays in encoded track order, without
+guessing which side faces forward.
+
+This caller borrows an open input and two output descriptors. It writes
+native YUV to each output and prints the clock of each picture on stdout.
+Run it under `std.sys.Host` and `std.tasks.PoolTasks`. Pass e.g. `[0, 7, 91]`
+for three display indices, or `[]` for every displayed picture.
+
+```blood
+fn read_pair(fd: std.os.Fd, outputs: [std.os.Fd], wanted: [u64]) needs { std.sys.Fs, std.sys.Stdio, std.tasks.Tasks } fails { std.sys.IoError, mp4.Bad, hevc.Bad } {
+    let movie = mp4.Movie.read(fd)?
+    let map = std.sys.Fs.mmap_ro_fd(fd)?
+    defer std.ReadMap.close(move map) ?? ()
+    let tracks = [hevc.video_track(movie, 0)?, hevc.video_track(movie, 1)?]
+    let buf = std.bytes.Bytes.new()
+    hevc.extract(movie, map.view_of(), tracks, wanted, 3) { clocks, pictures =>
+        for k in 0..clocks.len() {
+            let c = clocks[k]
+            std.sys.Stdio.write_out(std.bytes.of_str("${c.track},${c.index},${c.pts},${c.timescale}\n"))?
+            buf.clear()
+            pictures[k].write(mut buf)
+            std.sys.Fs.write_all(outputs[k], buf)?
+        }
+    }?
+}
+```
+
+- Each `Clock` gives the absolute `track`, zero-based display `index`, signed
+  `pts` and `timescale`. The time base is `1/timescale` seconds. Keep these
+  integers. `a.same_time(b)` compares different time bases exactly.
+- Display indices must increase strictly. Edits are visited in order. A
+  leading empty edit preserves the delay. A cut between two pictures starts
+  with the next whole picture at the edit boundary, matching the FFmpeg
+  comparisons below. Non-unit edit rates are rejected.
+- Before decoding a pair, the complete timelines must match in count and
+  time, including unrequested indices. Duplicate or backwards times, an
+  incomplete track, an out-of-range request and a missing decoded picture
+  fail with `hevc.Bad`. A later decoding or output error can follow earlier
+  callbacks. Discard partial output on error.
+- A sparse run begins at the preceding sync sample in display order. This
+  keeps leading B pictures that need references from before a CRA. Runs
+  overlap or join in decode order and stop after the furthest needed packet.
+  The decoder verifies each random access picture. With no sync table in
+  an ordinary MP4, decoding starts at the beginning.
+- Both decoders share one read-only file mapping. Only presentation and
+  packet metadata grow with the length of the input, subject to the MP4
+  limits. Each decoder keeps reference pictures and a bounded queue. The
+  thread count (1 to 64) is **per track**. One runs inline. With more, both
+  crews can work concurrently. The callback borrows the frames until it
+  returns. `Frame.write` appends to a buffer. `pieces` and `write_piece`
+  allow smaller writes. The [complete caller](../dropin/extract/main.blood)
+  shows both and reuses the drop-in scaler and PNG encoder.
+
+For sequential decoding, `Units.of_track(move movie, track, keys_only)`
+selects an absolute track using the container's own edit plan. The older
+`Units.of` and `bbhevc decode` still default to the first HEVC video.
+`Units.of_parts` accepts explicit MP4 packet windows for the selected track.
+These are lower-level operations. Use `extract` for the display index and
+clock checks.
+
+### Runnable caller
+
+```sh
+mkdir -p build
+blood build dropin --release -o build/smear
+blood build dropin.extract.main --release -o build/smear-extract
+mkdir -p build/pair build/preview build/one
+build/smear-extract dual.mp4 pair 0,7,91 yuv native 3 build/pair > build/clocks.csv
+build/smear-extract dual.mp4 pair 0,7,91 stack 384x384 3 build/preview
+build/smear-extract dual.mp4 1 7 png 384x384 2 build/one
+```
+
+The arguments are `INPUT N|pair all|I,J,... FORMAT native|WxH THREADS DIRECTORY`.
+`N` is a video ordinal. `pair` selects ordinals 0 and 1. Create an empty
+directory first. Existing output files are refused. The example never
+falls back. Its CSV on stdout reports `index,track,pts,timescale,width,height,depth`
+for the **source** frames.
+
+| Format | Files and layout |
+| --- | --- |
+| `yuv` | `track-K.yuv`, planar Y, U, V in display order. Use `native` for the original samples. |
+| `crc32` | `track-K.crc32`, one unsigned decimal CRC32 per native YUV frame. |
+| `rgb24`, `gray` | `track-K.rgb24` or `track-K.gray`, packed 8-bit samples. |
+| `png` | `track-K-I.png`, one PNG per selected track and display index. |
+| `stack` | `stack.rgba`, each pair is W by 2H, first lens above second, RGBA8 with opaque alpha. |
+
+Here `K` is an absolute track index and `I` a display index. Size applies to
+each lens separately. Native stacks need equal dimensions. Converted
+outputs require a stable, even-sized format supported by the drop-in
+picture converter. Full-range 10-bit conversion is unsupported. The CPU
+decoder limits above apply separately to each independent HEVC stream.
+This does not decode multiview HEVC layers or apply camera calibration.
+
+### Verification
+
+Use Blood 0.0.25 and separate FFmpeg and ffprobe binaries on PATH. The
+synthetic check makes two distinct x265 streams around an AAC stream,
+including open GOPs and B pictures. It compares decoded bytes and integer
+timestamps, checks scaled pixel differences separately and exercises
+intact fallback. Native subprocesses receive only `PATH=/nonexistent` and
+`SMEAR_SAY=1`. See also the [CLI subset](dropin.md#select-one-hevc-track).
+
+```sh
+blood test libs/hevc --release
+blood test dropin --release
+blood test libs/mp4
+python3 -B dropin/tools/test_hevc_extract.py
+# Optional local, zero-start, constant-rate 8-bit pair, including X5 INSV
+python3 -B dropin/tools/check_hevc_pair.py --full "$CAMERA"
+```
+
+The local check compares sparse YUV bytes, first-frame RGB and gray, and
+384x384 PNG pixels. With `--full` it compares the frame count, time base,
+every display timestamp and each raw frame's CRC32 against an independent
+FFmpeg decode. It reads the source in place and removes temporary outputs.
+
+### CPU benchmark
+
+Run from the repository root on Linux with the release binaries above.
+Choose fresh directories on the same filesystem. The larger run writes
+4,246,732,800 raw bytes per dense trial. Only one trial's output is kept
+at a time. The generated input and `results.json` remain for inspection.
+
+```sh
+python3 -Bu dropin/tools/bench_hevc_extract.py --work build/bench-1024 --size 1024x1024 --seconds 12 --threads 3 --trials 6
+python3 -Bu dropin/tools/bench_hevc_extract.py --work build/bench-3840 --size 3840x3840 --seconds 4 --threads 3 --trials 6
+```
+
+The generator uses FFmpeg's `testsrc2` at 24 fps and a mirrored, inverted
+second stream with interleaved AAC. It encodes x265 ultrafast, 8-bit 4:2:0,
+open GOP, four B pictures and a 24-frame key interval. Setup is timed
+separately. Both programs decode on the CPU with three decoder threads per
+track and write both native YUV streams to files. The example also writes
+its CSV. FFmpeg uses one filter thread and one rawvideo output thread per
+output. No intermediate remux is needed.
+
+Dense requests every frame. Sparse requests offsets 1 and 5 in the first,
+middle and last whole seconds. FFmpeg runs both as one sequential `select`
+and as three serial input seeks with relative selections. The latter writes
+one pair of files per group. Their hashes are checked in order. Each sparse
+result must also match bytes picked directly from the dense reference.
+
+Round zero warms each path. The next six rounds alternate dense order and
+cycle through all sparse orders. End-to-end wall time includes process
+launch, input setup, decoding, writes and exit. Seeks include all three
+processes. Peak RSS is the maximum for any one process from `wait4`. File
+sizes, allocated bytes, block I/O, CPU time, exact commands and SHA-256
+hashes are recorded. The timed region excludes hashing, validating clocks
+and deleting outputs. This measures warm-cache writes without an explicit
+disk flush. It does not measure cold storage or camera throughput.
