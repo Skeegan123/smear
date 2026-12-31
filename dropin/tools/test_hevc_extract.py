@@ -162,6 +162,32 @@ def converted_ten_bit(src):
     print("PASS 10-bit hardware and CPU converted outputs")
 
 
+def partial_write(src, refs):
+    """Fail after the first 1 MiB band. The limit applies only to the child."""
+    if sys.platform not in ("linux", "darwin"):
+        return
+    import resource
+    import signal
+
+    limit = 1 << 20
+
+    def cap():
+        signal.signal(signal.SIGXFSZ, signal.SIG_IGN)
+        resource.setrlimit(resource.RLIMIT_FSIZE, (limit, limit))
+
+    out = Path("partial-write")
+    out.mkdir()
+    p = subprocess.run([EXTRACT, "--hwaccel", "auto", src, "pair", "0", "yuv", "native", "1", out],
+                       env=NATIVE, capture_output=True, restore_signals=False, preexec_fn=cap, timeout=60)
+    assert p.returncode == 1 and not p.stdout and b"cannot write YUV" in p.stderr, p.stderr
+    if EXTRACT_FLAGS:
+        assert p.stderr.count(b"VideoToolbox hardware verified") == 2 and b"CPU" not in p.stderr
+    assert len(refs[0][0][1]) > limit
+    assert (out / "track-0.yuv").read_bytes() == refs[0][0][1][:limit]
+    assert (out / "track-2.yuv").stat().st_size == 0
+    print("PASS partial planar write stops without publishing clocks")
+
+
 def generate(path, size="320x192", duration=5, preset="fast", pix="yuv420p", key=24, extra=(),
              bframes=4, open_gop=True):
     """Two moving testsrc2 patterns, one inverted and mirrored, with AAC between them."""
@@ -534,6 +560,7 @@ def main():
             # Two forward jumps to IDR frames, including a deep first seek.
             check_pair(name, refs, [31, 49, 53, 97, 101], 2)
         if name == "ten.mp4":
+            partial_write(name, refs)
             indices = [0, 12, 23]
             example(name, "ten-crc", indices, "crc32")
             for k in refs:

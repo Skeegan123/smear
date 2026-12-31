@@ -39,7 +39,8 @@ pub fn main() -> u8 {
                 1
             }
             std.sys.IoError { path, kind } => {
-                std.sys.Stdio.eprintln("smear-extract: $path: $kind")
+                let why = if path == "" { "$kind" } else { "$path: $kind" }
+                std.sys.Stdio.eprintln("smear-extract: $why")
                 1
             }
         }
@@ -103,7 +104,10 @@ priv fn write_yuv(p: Frames, i: u64, fd: std.os.Fd, crc: bool, mut buf: std.byte
         }
     } catch {
         hevc.Bad { why } => fail dropin.hand(why)
-        std.sys.IoError { path, kind } => fail dropin.hand("$path: $kind")
+        std.sys.IoError { kind, .. } => {
+            let format = if crc { "CRC32" } else { "YUV" }
+            fail dropin.hand("cannot write $format ($kind)")
+        }
     }
 }
 
