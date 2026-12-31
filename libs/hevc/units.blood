@@ -114,6 +114,14 @@ pub fn Units.of_track(move movie: mp4.Movie, track: u64, keys_only: bool) -> Uni
 
 /// The packets and presentation times of chosen parts. Each starts at a random access picture.
 pub fn Units.of_parts(move movie: mp4.Movie, track: u64, move parts: Vec<mp4.Part>) -> Units fails { Bad } {
+    let u = Units.indexed(movie, track, move parts)?
+    u.movie = .Some(move movie)
+    move u
+}
+
+/// A cursor for feed_samples. Indexed callers can lend both cursors the
+/// same movie on each step without copying its sample tables.
+fn Units.indexed(movie: mp4.Movie, track: u64, move parts: Vec<mp4.Part>) -> Units fails { Bad } {
     check_track(movie, track)?
     if parts.is_empty() { fail Bad { why: "no parts of track $track" } }
     // With no ctts, DTS is also PTS. A partial ctts is different: the
@@ -129,7 +137,7 @@ pub fn Units.of_parts(move movie: mp4.Movie, track: u64, move parts: Vec<mp4.Par
             fail Bad { why: "invalid packet or time range for track $track" }
         }
     }
-    Units { movie: .Some(move movie), samples: mp4.Samples.new(track), track, parts: move parts, verify_start: true }
+    Units { samples: mp4.Samples.new(track), track, parts: move parts, verify_start: true }
 }
 
 /// The same units from the start of the file.

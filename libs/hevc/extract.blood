@@ -85,6 +85,8 @@ priv fn schedule(m: mp4.Movie, track: u64, indices: [u64]) -> Schedule fails { B
     let plan = mp4.plan(m, track)?
     let s = Schedule { track, scale: t.timescale }
     let next: u64 = 0
+    let walk = mp4.Samples.new(track)
+    let at: u64 = 0
     for edit in plan.parts {
         let part = edit
         // Without a sync table MP4 marks every sample as a key. Do not
@@ -92,9 +94,13 @@ priv fn schedule(m: mp4.Movie, track: u64, indices: [u64]) -> Schedule fails { B
         if !t.has_syncs && part.first < t.present { part.first = 0 }
         let points: Vec<Point> = []
         let covered = std.i64.MIN
-        let walk = mp4.Samples.new(track)
-        for i in 0..part.last {
+        // Keep our place for forward edits. An overlap or repeat needs
+        // an earlier sync sample, so restart the table walk in that case.
+        if part.first < at { walk = mp4.Samples.new(track); at = 0 }
+        while at < part.last {
+            let i = at
             let .Some(p) = walk.next(m)? else { fail Bad { why: "track $track ends before packet $i" } }
+            at += 1
             if i < part.first || p.pts >= part.to { continue }
             if p.pts < part.from {
                 covered = std.num.max(covered, p.pts + p.duration.to_i64())
@@ -117,18 +123,37 @@ fn check_pair(a: Schedule, b: Schedule) fails { Bad } {
     }
 }
 
-/// Reference pictures between requested ones may also be displayed.
-/// Check the timestamp carried through the decoder, never label a later
-/// picture with the missing picture's index.
-priv fn at_clock(mut v: Video, c: Crew, data: [u8], want: Clock) -> Frame fails { Bad } {
-    while v.next(c, data)? is .Some(f) {
-        if f.time == .Some(want.pts) { return move f }
-        let t = f.time
-        c.give_back(move f)
-        if t is .None { fail Bad { why: "missing timestamp in track ${want.track}" } }
-        if (t ?? 0) > want.pts { break }
+priv fn missing(want: Clock) -> Bad {
+    Bad { why: "missing picture ${want.index} at ${want.pts}/${want.timescale} in track ${want.track}" }
+}
+
+/// Feed both decoders before waiting for another completion. A deep
+/// seek may need several rounds of hidden reference pictures on each.
+priv fn read_at(m: mp4.Movie, data: [u8], clocks: [Clock], mut videos: Vec<Video>, crews: [Crew], mut frames: Vec<Frame>) fails { Bad } {
+    let slots: [Option<u64>; 2] = [.None; 2]
+    loop {
+        let waiting: Option<u64> = .None
+        for k in 0..clocks.len() {
+            if slots[k] is .Some(_) { continue }
+            slots[k] = videos[k].poll_picture(crews[k], data, .Some(m), .Some(clocks[k].pts))?
+            if slots[k] is .None {
+                if videos[k].flying == 0 { fail missing(clocks[k]) }
+                waiting = .Some(k)
+            }
+        }
+        let .Some(k) = waiting else { break }
+        videos[k].wait(crews[k])
     }
-    fail Bad { why: "missing picture ${want.index} at ${want.pts}/${want.timescale} in track ${want.track}" }
+    for k in 0..clocks.len() {
+        let .Some(at) = slots[k] else { fail missing(clocks[k]) }
+        let frame = videos[k].picture_at(at)?
+        // A missing frame cannot be replaced by a later one.
+        if frame.time != .Some(clocks[k].pts) {
+            crews[k].give_back(move frame)
+            fail missing(clocks[k])
+        }
+        frames.push_linear(move frame)
+    }
 }
 
 /// Read one or two absolute track indices in file order. Resolve video
@@ -150,7 +175,7 @@ pub fn extract(m: mp4.Movie, data: [u8], tracks: [u64], indices: [u64], threads:
     let inputs: Vec<Units> = []
     for k in tracks {
         let s = schedule(m, k, indices) catch { mp4.Bad { why } => fail Bad { why }, _ => ? }
-        inputs.push(Units.of_parts(m.clone(), k, std.mem.take(mut s.parts))?)
+        inputs.push(Units.indexed(m, k, std.mem.take(mut s.parts))?)
         plans.push(move s)
     }
     if plans.len() == 2 { check_pair(plans[0], plans[1])? }
@@ -173,16 +198,11 @@ pub fn extract(m: mp4.Movie, data: [u8], tracks: [u64], indices: [u64], threads:
         defer release_frames(move frames, crews.view_linear())
         let clocks: Vec<Clock> = []
         let count = if indices.is_empty() { plans[0].times.len() } else { indices.len() }
-        // Start both decoders before waiting for either first frame.
-        if threads > 1 { for k in 0..videos.len() { videos[k].fill(crews[k], data)? } }
         for i in 0..count {
             let index = if indices.is_empty() { i } else { indices[i] }
             clocks.clear()
-            for k in 0..plans.len() {
-                let clock = plans[k].clock(index)
-                clocks.push(clock)
-                frames.push_linear(at_clock(mut videos[k], crews[k], data, clock)?)
-            }
+            for k in 0..plans.len() { clocks.push(plans[k].clock(index)) }
+            read_at(m, data, clocks, mut videos, crews.view_linear(), mut frames)?
             see(clocks, frames.view_linear())?
             while (try frames.pop_linear()).ok() is .Some(f) { crews[frames.len()].give_back(move f) }
         }

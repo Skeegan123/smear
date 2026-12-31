@@ -154,52 +154,62 @@ pub fn Video.close(move v: Video, c: Crew) {
 /// How many units of time a second has, when the file is a movie.
 pub fn Video.timescale(v: Video) -> Option<u64> { v.units.timescale() }
 
-fn Video.fill(mut v: Video, c: Crew, data: [u8]) fails { Bad } {
-    // Enough work for all threads, but only so many pictures that their number stays small.
-    let ahead = if v.threads == 1 { 1 } else { 2 * v.threads + 1 }
-    while !v.over && v.flying < ahead && v.slices < MOST_SLICES && v.flying + v.ready.len() < ahead + v.planner.buffer { v.plan(c, data)? }
-}
-
 /// The next picture in the order of showing. `data` is the whole file, the same in every call.
 pub fn Video.next(mut v: Video, c: Crew, data: [u8]) -> Option<Frame> fails { Bad } {
     loop {
+        let ready = v.poll_picture(c, data, .None, .None)?
+        if ready is .Some(i) { return .Some(v.picture_at(i)?) }
+        if v.flying == 0 { return .None }
+        v.wait(c)
+    }
+}
+
+/// Advance without waiting on a decoder thread. This lets a pair refill
+/// both crews while decoding the pictures before a sparse request. A slot
+/// stays valid until the next operation on this Video. No slot and no
+/// outstanding work means end of stream.
+fn Video.poll_picture(mut v: Video, c: Crew, data: [u8], movie: Option<view mp4.Movie>, from: Option<i64>) -> Option<u64> fails { Bad } {
+    let ahead = if v.threads == 1 { 1 } else { 2 * v.threads + 1 }
+    loop {
         while c.done.try_recv().ok() is .Some(d) { v.take(move d) }
         v.drop_hidden(c)
-        v.fill(c, data)?
+        while !v.over && v.flying < ahead && v.slices < MOST_SLICES && v.flying + v.ready.len() < ahead + v.planner.buffer {
+            v.submit(c, data, movie)?
+        }
         if v.given == v.planner.shown.len() {
             if !v.over && v.slices < MOST_SLICES {
-                v.plan(c, data)?
+                v.submit(c, data, movie)?
                 continue
             }
-            if v.flying > 0 {
-                v.wait(c)
-                continue
-            }
+            if v.flying > 0 { return .None }
             if v.damaged is .Some((_, why)) { fail Bad { why: why.clone() } }
             if v.trouble is .Some(why) { fail Bad { why: why.clone() } }
             return .None
         }
         let id = v.planner.shown[v.given]
         // Whether an earlier picture is damaged is known only when all earlier ones are done.
-        if v.whole <= id {
-            v.wait(c)
-            continue
-        }
+        if v.whole <= id { return .None }
         if v.damaged is .Some((k, why)) { if id >= k { fail Bad { why: why.clone() } } }
-        v.given += 1
         let at = v.ready.find_index { d => d.id == id }
         let .Some(i) = at else { fail Bad { why: "picture $id was lost" } }
+        let moment = v.ready[i].moment
+        let early = from is .Some(t) && moment.time is .Some(x) && x < t
+        if !moment.hidden && !early { return .Some(i) }
+        v.given += 1
         let .Some(d) = (try v.ready.swap_remove(i)).ok() else { fail Bad { why: "picture $id was lost" } }
-        if d.moment.hidden {
-            d.close(c.shelf)
-            continue
-        }
-        let Done { picture, shape, moment, .. } = move d
-        let .Some(h) = move picture else { fail Bad { why: "picture $id was lost" } }
-        return .Some(Frame {
-            picture: move h, wide: shape.wide, high: shape.high, left: shape.left, top: shape.top, width: shape.width, height: shape.height,
-            depth: shape.depth, chroma_depth: shape.chroma_depth, tree: shape.tree, time: moment.time,
-        })
+        d.close(c.shelf)
+    }
+}
+
+fn Video.picture_at(mut v: Video, i: u64) -> Frame fails { Bad } {
+    let id = v.planner.shown[v.given]
+    v.given += 1
+    let .Some(d) = (try v.ready.swap_remove(i)).ok() else { fail Bad { why: "picture $id was lost" } }
+    let Done { picture, shape, moment, .. } = move d
+    let .Some(h) = move picture else { fail Bad { why: "picture $id was lost" } }
+    Frame {
+        picture: move h, wide: shape.wide, high: shape.high, left: shape.left, top: shape.top, width: shape.width, height: shape.height,
+        depth: shape.depth, chroma_depth: shape.chroma_depth, tree: shape.tree, time: moment.time,
     }
 }
 
@@ -248,13 +258,21 @@ pub fn Video.drop_hidden(mut v: Video, c: Crew) {
 
 /// Reads units until there is one more picture to decode, and gives it to the threads.
 pub fn Video.plan(mut v: Video, c: Crew, data: [u8]) fails { Bad } {
+    v.submit(c, data, .None)?
+}
+
+priv fn Video.submit(mut v: Video, c: Crew, data: [u8], movie: Option<view mp4.Movie>) fails { Bad } {
     if v.given > 256 {
         let left: Vec<u64> = v.planner.shown.view_of()[v.given..].to_vec()
         v.planner.shown = move left
         v.given = 0
     }
     v.planner.tidy(c.shelf)
-    match try v.units.feed(data, mut v.planner, 1) {
+    let got = try {
+        if movie is .Some(m) { v.units.feed_samples(data, m, mut v.planner, 1)? }
+        else { v.units.feed(data, mut v.planner, 1)? }
+    }
+    match move got {
         .Ok(true) => ()
         .Ok(false) => {
             v.over = true
