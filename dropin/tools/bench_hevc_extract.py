@@ -46,7 +46,9 @@ def commands(engine, source, threads, selected, output):
     jobs = []
     for k, (second, frames) in enumerate(groups):
         accel = ["-hwaccel", "videotoolbox", "-hwaccel_output_format", "videotoolbox_vld"] if hardware else ["-hwaccel", "none"]
-        cmd = [FFMPEG, "-nostdin", "-v", "error", "-xerror", "-filter_threads", 1, *accel, "-threads:v", threads]
+        # Extra FFmpeg frame threads buffer more hardware surfaces. Use
+        # one per track for VT and match CPU thread counts separately.
+        cmd = [FFMPEG, "-nostdin", "-v", "error", "-xerror", "-filter_threads", 1, *accel, "-threads:v", 1 if hardware else threads]
         if second:
             cmd.extend(["-ss", second])
         if seek:
@@ -156,7 +158,7 @@ def main():
     parser.add_argument("--size", default="1024x1024")
     parser.add_argument("--seconds", type=int, default=12)
     parser.add_argument("--preset", default="ultrafast")
-    parser.add_argument("--threads", type=int, default=3, help="decoder threads per track")
+    parser.add_argument("--threads", type=int, default=3, help="CPU decoder threads per track")
     parser.add_argument("--trials", type=int, default=6)
     parser.add_argument("--videotoolbox", action="store_true", help="add Smear and FFmpeg hardware runs on macOS")
     args = parser.parse_args()

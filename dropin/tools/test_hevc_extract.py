@@ -162,14 +162,15 @@ def converted_ten_bit(src):
     print("PASS 10-bit hardware and CPU converted outputs")
 
 
-def generate(path, size="320x192", duration=5, preset="fast", pix="yuv420p", key=24, extra=()):
+def generate(path, size="320x192", duration=5, preset="fast", pix="yuv420p", key=24, extra=(),
+             bframes=4, open_gop=True):
     """Two moving testsrc2 patterns, one inverted and mirrored, with AAC between them."""
     source = f"testsrc2=s={size}:r=24:d={duration}"
     ff("-f", "lavfi", "-i", source,
        "-f", "lavfi", "-i", f"sine=frequency=750:sample_rate=48000:duration={duration}",
        "-f", "lavfi", "-i", source + ",hflip,negate", "-map", "0:v", "-map", "1:a", "-map", "2:v",
        "-c:a", "aac", "-c:v", "libx265", "-preset", preset, "-pix_fmt", pix,
-       "-x265-params", f"pools=2:frame-threads=2:bframes=4:b-adapt=0:keyint={key}:min-keyint={key}:scenecut=0:open-gop=1:log-level=error",
+       "-x265-params", f"pools=2:frame-threads=2:bframes={bframes}:b-adapt=0:keyint={key}:min-keyint={key}:scenecut=0:open-gop={int(open_gop)}:log-level=error",
        "-tag:v", "hvc1", "-movflags", "+faststart", "-video_track_timescale", "24000", *extra, path)
 
 
@@ -471,6 +472,7 @@ def different_lenses(src):
     refs = reference(name)
     assert list(refs) == [1, 2] and [v[0][0][4:6] for v in refs.values()] == [(320, 192), (256, 160)]
     check_pair(name, refs, [0, 15, 16, 23, 24, 47, 48, 77, 101, 119], 3)
+    check_pair(name, refs, [0, 1, 15, 89, 119], 1)
     example(name, "bad", [0], "stack", error=True)
     example(name, "resized", [0], "stack", "128x80")
     stack = Path("resized/stack.rgba").read_bytes()
@@ -502,7 +504,9 @@ def main():
     src = "dual.mp4"
     generate(src)
     edit_fixtures(src)
-    generate("ten.mp4", duration=2, pix="yuv420p10le")
+    # Cross the 1 MiB streaming boundary in a 10-bit plane.
+    generate("ten.mp4", size="1024x576", duration=1, pix="yuv420p10le")
+    generate("closed.mp4", preset="medium", key=48, bframes=15, open_gop=False)
     generate("vfr.mp4", duration=3, extra=("-vf", r"select=not(eq(mod(n\,5)\,1))", "-fps_mode:v", "vfr"))
     full = ("-color_range", "pc", "-colorspace", "bt709", "-movflags", "+write_colr")
     generate("full.mp4", duration=1, extra=full)
@@ -516,7 +520,7 @@ def main():
     double_clock(src, "clock.mp4")
     ff("-i", src, "-map", "0", "-c", "copy", "-movflags", "+negative_cts_offsets", "negative.mp4")
     ff("-i", src, "-map", "0", "-c", "copy", "-movflags", "empty_moov+default_base_moof+frag_keyframe", "fragments.mp4")
-    for name in (src, "delay.mov", "trim.mp4", "fraction.mp4", "end.mp4", "clock.mp4",
+    for name in (src, "closed.mp4", "delay.mov", "trim.mp4", "fraction.mp4", "end.mp4", "clock.mp4",
                  "ten.mp4", "vfr.mp4", "full.mp4", "ten-full.mp4", "negative.mp4", "fragments.mp4"):
         refs = reference(name)
         if EXTRACT_FLAGS and name in (src, "ten.mp4", "full.mp4", "ten-full.mp4"):
@@ -526,6 +530,15 @@ def main():
             print(name, "PASS retained surfaces")
         check_pair(name, refs, "all", 3)
         check_pair(name, refs, [i for i in SPARSE if i < len(refs[0])], 1)
+        if name == "closed.mp4":
+            # Two forward jumps to IDR frames, including a deep first seek.
+            check_pair(name, refs, [31, 49, 53, 97, 101], 2)
+        if name == "ten.mp4":
+            indices = [0, 12, 23]
+            example(name, "ten-crc", indices, "crc32")
+            for k in refs:
+                assert list(map(int, Path(f"ten-crc/track-{k}.crc32").read_text().splitlines())) == [
+                    zlib.crc32(refs[k][i][1]) for i in indices]
         if name in ("fraction.mp4", "end.mp4"):
             for lens, track in enumerate(refs):
                 assert native("-i", name, "-map", f"0:v:{lens}", "-f", "rawvideo", "-") == b"".join(x[1] for x in refs[track])

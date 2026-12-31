@@ -24,7 +24,7 @@ typedef struct {
     CMVideoFormatDescriptionRef description;
     Format format;
     OSType pixels;
-    Slot slots[24]; // SLOTS in extract.blood
+    Slot slots[24]; // Window in extract.blood
     atomic_int failure;
     bool verified;
 } Decoder;
@@ -46,26 +46,31 @@ size_t bbvt_error(uint8_t *out, size_t size) {
 
 enum { DROPPED = 1, WRONG_TIME, WRONG_SURFACE };
 
+static void note_failure(Decoder *v, int32_t status) {
+    int clear = 0;
+    atomic_compare_exchange_strong(&v->failure, &clear, status);
+}
+
 static void receive(void *context, void *ref, OSStatus status, VTDecodeInfoFlags flags,
                     CVImageBufferRef image, CMTime pts, CMTime duration) {
     (void)duration;
     Decoder *v = context;
     Slot *slot = ref;
     if (status) {
-        atomic_store(&v->failure, status);
+        note_failure(v, status);
         return;
     }
     if (!slot) return; // reference only
     if (!image || (flags & kVTDecodeInfo_FrameDropped)) {
-        atomic_store(&v->failure, DROPPED);
+        note_failure(v, DROPPED);
     } else if (!CMTIME_IS_NUMERIC(pts) || CMTimeCompare(pts, slot->expected) != 0 || slot->image) {
-        atomic_store(&v->failure, WRONG_TIME);
+        note_failure(v, WRONG_TIME);
     } else if (CVPixelBufferGetPixelFormatType(image) != v->pixels ||
                CVPixelBufferGetPlaneCount(image) != 2 ||
                CVPixelBufferGetWidth(image) != v->format.width ||
                CVPixelBufferGetHeight(image) != v->format.height ||
                !CVPixelBufferGetIOSurface(image)) {
-        atomic_store(&v->failure, WRONG_SURFACE);
+        note_failure(v, WRONG_SURFACE);
     } else {
         // This is the only writer to this slot. Blood waits before taking it.
         slot->image = CVPixelBufferRetain(image);
@@ -89,12 +94,13 @@ void bbvt_close(Decoder *v) {
     free(v);
 }
 
-// A fresh session for each independent random access run. Reuse the
+// A fresh session for open-GOP and backwards random access. Reuse the
 // immutable format description, but retire the old reference pictures
 // before claiming another hardware decoder. Even a pair needs at most two.
 int32_t bbvt_restart(Decoder *v) {
     @autoreleasepool {
         end_session(v);
+        atomic_store(&v->failure, 0);
         v->verified = false;
         NSDictionary *spec = @{(id)kVTVideoDecoderSpecification_RequireHardwareAcceleratedVideoDecoder: @YES};
         NSDictionary *attributes = @{
@@ -138,6 +144,7 @@ int32_t bbvt_submit(Decoder *v, const uint8_t *src, size_t length, int64_t pts, 
     const int32_t scale = (int32_t)v->format.scale;
     CMSampleTimingInfo timing = {CMTimeMake((int64_t)duration, scale), CMTimeMake(pts, scale), CMTimeMake(dts, scale)};
     Slot *slot = ticket < 0 ? NULL : &v->slots[ticket];
+    if (slot && slot->image) return reject("picture slot still in use", 0);
     if (slot) slot->expected = timing.presentationTimeStamp;
     // An async decoder may hold the sample beyond the FFI call. Copy only
     // the compressed access unit, never an entire stream or a decoded plane.
@@ -208,11 +215,11 @@ static bool ten_bit(CVPixelBufferRef b) {
            type == kCVPixelFormatType_420YpCbCr10BiPlanarFullRange;
 }
 
-int32_t bbvt_planar(CVPixelBufferRef b, uint8_t *out, size_t size, int32_t luma) {
+int32_t bbvt_lock(CVPixelBufferRef b, int32_t luma) {
     const size_t w = CVPixelBufferGetWidth(b), h = CVPixelBufferGetHeight(b);
     const bool deep = ten_bit(b);
     const size_t row = w * (deep ? 2 : 1);
-    if (size != row*h + (luma ? 0 : row*h/2) ||
+    if (!w || !h || (w & 1) || (h & 1) ||
         CVPixelBufferGetWidthOfPlane(b, 0) != w || CVPixelBufferGetHeightOfPlane(b, 0) != h ||
         CVPixelBufferGetWidthOfPlane(b, 1) != w/2 || CVPixelBufferGetHeightOfPlane(b, 1) != h/2)
         return reject("inconsistent plane sizes", 0);
@@ -222,11 +229,44 @@ int32_t bbvt_planar(CVPixelBufferRef b, uint8_t *out, size_t size, int32_t luma)
     const uint8_t *uv = luma ? NULL : CVPixelBufferGetBaseAddressOfPlane(b, 1);
     const size_t sy = CVPixelBufferGetBytesPerRowOfPlane(b, 0);
     const size_t sc = CVPixelBufferGetBytesPerRowOfPlane(b, 1);
-    const bool aligned = !deep || !(((uintptr_t)out | (uintptr_t)y | (uintptr_t)uv | sy | sc) & 1);
-    bool ok = y && (luma || uv) && sy >= row && sc >= row && aligned;
-    if (ok) bbvt_planes(out, y, sy, uv, sc, w, h, deep);
-    r = CVPixelBufferUnlockBaseAddress(b, kCVPixelBufferLock_ReadOnly);
-    if (!ok || r) return reject("invalid plane data or pitch", r);
+    const bool aligned = !deep || !(((uintptr_t)y | (uintptr_t)uv | sy | sc) & 1);
+    if (!y || (!luma && !uv) || sy < row || sc < row || !aligned) {
+        CVPixelBufferUnlockBaseAddress(b, kCVPixelBufferLock_ReadOnly);
+        return reject("invalid plane data or pitch", 0);
+    }
+    return 1;
+}
+
+int32_t bbvt_unlock(CVPixelBufferRef b) {
+    CVReturn r = CVPixelBufferUnlockBaseAddress(b, kCVPixelBufferLock_ReadOnly);
+    return r ? reject("cannot unlock decoded surface", r) : 1;
+}
+
+int32_t bbvt_planar(CVPixelBufferRef b, uint8_t *out, size_t size, int32_t luma) {
+    const size_t w = CVPixelBufferGetWidth(b), h = CVPixelBufferGetHeight(b);
+    const bool deep = ten_bit(b);
+    const size_t n = w * h * (deep ? 2 : 1);
+    if (size != n + (luma ? 0 : n/2) || (deep && ((uintptr_t)out & 1)))
+        return reject("invalid planar output", 0);
+    if (!bbvt_lock(b, luma)) return 0;
+    bbvt_planes(out, CVPixelBufferGetBaseAddressOfPlane(b, 0), CVPixelBufferGetBytesPerRowOfPlane(b, 0),
+        luma ? NULL : CVPixelBufferGetBaseAddressOfPlane(b, 1), CVPixelBufferGetBytesPerRowOfPlane(b, 1),
+        w, h, deep);
+    return bbvt_unlock(b);
+}
+
+// One lock covers all three planes and all writes for this picture.
+int32_t bbvt_rows(CVPixelBufferRef b, uint64_t plane, uint64_t first, uint8_t *out, size_t size) {
+    const size_t input = plane ? 1 : 0;
+    const bool deep = ten_bit(b);
+    const size_t w = CVPixelBufferGetWidthOfPlane(b, input), h = CVPixelBufferGetHeightOfPlane(b, input);
+    const size_t row = w * (deep ? 2 : 1);
+    if (plane > 2 || !row || first >= h || !size || size % row || size / row > h - first ||
+        (deep && ((uintptr_t)out & 1))) return reject("invalid planar row range", 0);
+    const uint8_t *p = CVPixelBufferGetBaseAddressOfPlane(b, input);
+    const size_t stride = CVPixelBufferGetBytesPerRowOfPlane(b, input);
+    if (!p) return reject("missing plane data", 0);
+    bbvt_band(out, p + first*stride, stride, w, size / row, (unsigned)plane, deep);
     return 1;
 }
 
@@ -265,4 +305,5 @@ uint64_t bbvt_metal(CVMetalTextureRef texture) {
 }
 
 void bbvt_drop_texture(CVMetalTextureRef texture) { CFRelease(texture); }
+void bbvt_flush_cache(CVMetalTextureCacheRef cache) { CVMetalTextureCacheFlush(cache, 0); }
 void bbvt_drop_cache(CVMetalTextureCacheRef cache) { CFRelease(cache); }

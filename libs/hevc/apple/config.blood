@@ -28,11 +28,21 @@ fn settings(m: mp4.Movie, track: u64) -> Config fails { hevc.Bad, mp4.Bad } {
     let boxes = mp4.tail(entries[0].body, 78)?
     let d = m.head.view_of()
     let .Some(c) = mp4.find_atom(d, boxes, mp4.tag("hvcC")) else { fail hevc.Bad { why: "no hvcC in track $track" } }
+    config(d[c.at..c.at + c.len], sample_range(d, boxes)?, scale)?
+}
+
+/// A colour profile can precede the nclx box. Check every range flag
+/// before selecting the pixel format to avoid implicit range conversion.
+fn sample_range(d: [u8], boxes: mp4.Span) -> Option<bool> fails { mp4.Bad } {
     let range: Option<bool> = .None
-    if mp4.find_atom(d, boxes, mp4.tag("colr")) is .Some(x) {
-        if mp4.get32(d, x, 0)? == mp4.tag("nclx") { range = .Some(mp4.get8(d, x, 10)? & 128 != 0) }
+    let at = boxes.at
+    while mp4.next_atom(d, mut at, boxes.at + boxes.len)? is .Some(x) {
+        if x.kind != mp4.tag("colr") || mp4.get32(d, x.body, 0)? != mp4.tag("nclx") { continue }
+        let flag = mp4.get8(d, x.body, 10)? & 128 != 0
+        if range is .Some(old) && old != flag { fail mp4.Bad { why: "MP4 colour boxes disagree about the sample range" } }
+        range = .Some(flag)
     }
-    config(d[c.at..c.at + c.len], range, scale)?
+    range
 }
 
 /// HEVCDecoderConfigurationRecord (ISO/IEC 14496-15). Require one stable
@@ -73,8 +83,13 @@ fn config(d: [u8], range: Option<bool>, scale: u64) -> Config fails { hevc.Bad }
     if (s.depth != 8 && s.depth != 10) || s.depth != s.chroma_depth || s.width % 2 != 0 || s.height % 2 != 0 || s.left != 0 || s.top != 0 {
         fail hevc.Bad { why: "VideoToolbox needs an even 8 or 10 bit 4:2:0 picture starting at the top left" }
     }
-    if range is .Some(a) && s.full_range is .Some(b) && a != b { fail hevc.Bad { why: "HEVC and MP4 disagree about the sample range" } }
-    let full = s.full_range ?? (range ?? false)
+    hevc.unescape(sets[2], sets[2].len(), mut unit)
+    let picture_id: u64 = 0
+    let p = hevc.Picture.read(unit, mut picture_id)?
+    if p.sequence != id { fail hevc.Bad { why: "the HEVC picture refers to a missing sequence" } }
+    // H.265 E.3.1 infers video range when the bitstream omits the flag.
+    let full = s.full_range ?? false
+    if range is .Some(a) && a != full { fail hevc.Bad { why: "HEVC and MP4 disagree about the sample range" } }
     let format = Format { width: s.width, height: s.height, depth: s.depth, full: if full { 1 } else { 0 }, length, scale }
     Config { format, sets: move sets }
 }

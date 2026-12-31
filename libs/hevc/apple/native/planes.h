@@ -41,3 +41,25 @@ static inline void bbvt_planes(uint8_t *restrict out, const uint8_t *y, size_t s
         }
     }
 }
+
+// For a sequential sink, emit one component at a time in planar order.
+// Never copy a decoded surface into another full-size staging buffer.
+static inline void bbvt_band(uint8_t *restrict out, const uint8_t *p, size_t stride,
+                             size_t width, size_t rows, unsigned plane, bool deep) {
+    if (!plane) {
+        bbvt_planes(out, p, stride, NULL, 0, width, rows, deep);
+        return;
+    }
+    const size_t offset = plane - 1;
+    for (size_t j = 0; j < rows; ++j) {
+        if (deep) {
+            uint16_t *dst = (uint16_t *)out + j*width;
+            const uint16_t *src = (const uint16_t *)(p + j*stride) + offset;
+            for (size_t i = 0; i < width; ++i) dst[i] = src[2*i] >> 6;
+        } else {
+            uint8_t *dst = out + j*width;
+            const uint8_t *src = p + j*stride + offset;
+            for (size_t i = 0; i < width; ++i) dst[i] = src[2*i];
+        }
+    }
+}

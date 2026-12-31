@@ -90,12 +90,17 @@ priv fn write_yuv(p: Frames, i: u64, fd: std.os.Fd, crc: bool, mut buf: std.byte
     try {
         match p {
             .Cpu(cpu) => return yuv(cpu[i], fd, crc, mut buf)?
-            .Apple(images) => download(images[i], mut buf, false)?
+            .Apple(images) => {
+                let bytes = std.mem.take(mut buf).into_vec()
+                let sum: u32 = 0
+                images[i].chunks(mut bytes) { rows =>
+                    if crc { sum = std.hash.crc32_from(sum, rows) }
+                    else { std.sys.Fs.write_all(fd, rows)? }
+                }?
+                buf = std.bytes.Bytes.from_vec(move bytes)
+                if crc { std.sys.Fs.write_all(fd, std.bytes.of_str("$sum\n"))? }
+            }
         }
-        if crc {
-            let sum = std.hash.crc32_from(0, buf.view_of())
-            std.sys.Fs.write_all(fd, std.bytes.of_str("$sum\n"))?
-        } else { std.sys.Fs.write_all(fd, buf.view_of())? }
     } catch {
         hevc.Bad { why } => fail dropin.hand(why)
         std.sys.IoError { path, kind } => fail dropin.hand("$path: $kind")
@@ -119,10 +124,10 @@ priv fn write_planar(p: Frames, files: [std.os.Fd], crc: bool, parallel: bool,
     right?
 }
 
-priv fn run(args: Vec<str>) needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, std.tasks.Tasks, hevc.apple.Native } fails { std.sys.IoError, hevc.Bad, mp4.Bad, dropin.Hand } {
-    let mode = decoder(args)?
+priv fn run(argv: Vec<str>) needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, std.tasks.Tasks, hevc.apple.Native } fails { std.sys.IoError, hevc.Bad, mp4.Bad, dropin.Hand } {
+    let mode = decoder(argv)?
     let say = (std.sys.Env.var("SMEAR_SAY") ?? "") == "1"
-    let args = args[args.len() - 7..]
+    let args = argv[argv.len() - 7..]
     let path = args[0].clone()
     let which = args[1].clone()
     let selected = args[2].clone()

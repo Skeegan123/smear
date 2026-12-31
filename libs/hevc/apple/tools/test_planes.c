@@ -37,6 +37,18 @@ static void check(size_t w, size_t h, bool deep, bool padded) {
         assert(got);
         bbvt_planes(got, y, sy, luma ? NULL : uv, sc, w, h, deep);
         assert(!memcmp(got, want, bytes));
+        memset(got, 0xff, bytes);
+        size_t at = 0;
+        for (unsigned plane = 0; plane < (luma ? 1u : 3u); ++plane) {
+            size_t width = plane ? w/2 : w, height = plane ? h/2 : h;
+            size_t stride = plane ? sc : sy;
+            for (size_t j = 0; j < height; j += 17) {
+                size_t rows = height-j < 17 ? height-j : 17;
+                bbvt_band(got + at, (plane ? uv : y) + j*stride, stride, width, rows, plane, deep);
+                at += rows * width * unit;
+            }
+        }
+        assert(at == bytes && !memcmp(got, want, bytes));
         free(got);
     }
     free(want);

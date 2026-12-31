@@ -1,6 +1,6 @@
 // Exercise the actual bindings with padded synthetic Core Video buffers.
 // A Metal blit reads both textures after the caller releases the frame.
-// Build and run on macOS as described in docs/hevc.md.
+// Build and run on macOS as described in docs/hevc-apple.md.
 #include "../native/video.m"
 #include <assert.h>
 
@@ -26,6 +26,29 @@ static void check(OSType type) {
         }
         assert(!CVPixelBufferUnlockBaseAddress(b, 0));
 
+        // Padded planes, including a short last band. Read the same
+        // surface again afterwards to check the lock lifetime.
+        const size_t size = width * (h + h/2);
+        uint8_t *whole = malloc(size), *bands = malloc(size);
+        assert(whole && bands && bbvt_lock(b, 0));
+        assert(!bbvt_rows(b, 3, 0, bands, width));
+        assert(!bbvt_rows(b, 0, h - 1, bands, 2*width));
+        assert(!bbvt_rows(b, 1, 0, bands, width - 1));
+        size_t used = 0;
+        for (size_t plane = 0; plane < 3; ++plane) {
+            const size_t height = plane ? h/2 : h;
+            for (size_t row = 0; row < height; row += 13) {
+                size_t rows = height - row < 13 ? height - row : 13;
+                size_t n = rows * (plane ? width/2 : width);
+                assert(bbvt_rows(b, plane, row, bands + used, n));
+                used += n;
+            }
+        }
+        assert(bbvt_unlock(b) && used == size);
+        assert(bbvt_planar(b, whole, size, 0) && !memcmp(whole, bands, size));
+        free(whole);
+        free(bands);
+
         CVMetalTextureCacheRef cache = bbvt_cache();
         assert(cache && !bbvt_texture(cache, b, 2));
         CVMetalTextureRef handles[2];
@@ -35,6 +58,7 @@ static void check(OSType type) {
             bbvt_retain(b);
         }
         bbvt_release(b);
+        bbvt_flush_cache(cache);
         bbvt_drop_cache(cache);
 
         id<MTLDevice> device = MTLCreateSystemDefaultDevice();

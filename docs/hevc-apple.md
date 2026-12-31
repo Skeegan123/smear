@@ -42,9 +42,12 @@ Smear downloads the requested pictures. Planar packing, scaling, colour
 conversion, stacking and PNG encoding run on the CPU. The thread argument
 controls CPU decoding. Values above one allow concurrent native planar
 writes. On macOS they also let two workers convert a pair for
-an explicit `WxH` output. Each worker uses its own buffers. The writer
-keeps the original track order. Use one worker to share a single conversion
-buffer across the lenses. VideoToolbox schedules its own decoder work.
+an explicit `WxH` output. Each worker uses its own full input and output
+buffers, even when the size equals or exceeds the source dimensions.
+The writer keeps the original track order. Use one worker to share a
+single conversion buffer across the lenses. Native YUV and CRC32 output
+only need 1 MiB of packing space per worker. VideoToolbox schedules
+its own decoder work.
 
 ## Consume surfaces in Blood
 
@@ -80,7 +83,11 @@ to keep a frame beyond the callback. Call `close()` on the retained frame
 after use. The [retention example](../libs/hevc/apple/tools/retain.blood)
 reads the first pair after closing both decoders and the input.
 
-The cache uses the default Metal device. Each `Texture` keeps its pixel
+The cache uses the default Metal device. Binding a plane takes an
+exclusive borrow of the cache. Use a separate cache per concurrent
+producer. Core Video [automatically flushes unused entries](https://developer.apple.com/documentation/corevideo/cvmetaltexturecacheflush%28_%3A_%3A%29).
+Call `cache.flush()` to release unused entries under memory pressure.
+Each `Texture` keeps its pixel
 buffer and Core Video texture alive. `metal()` borrows the underlying
 `id<MTLTexture>`. For asynchronous GPU work, move both textures into a
 bounded queue and close them **after the command buffer completes**.
@@ -97,6 +104,11 @@ is given by `Frame.full_range`. The views preserve the coded values.
 For CPU work, `frame.planar(mut bytes)` overwrites a reusable `Vec<u8>`
 with tightly packed Y, Cb, Cr. Pass `true` as a second argument for
 luma alone. The 10-bit planar output uses low bits, little endian.
+`frame.chunks(mut scratch) { bytes => ... }?` streams the same samples in
+Y, Cb, Cr order with up to 1 MiB of reusable `Vec<u8>` storage. The
+surface stays locked for the entire call. Consume each slice before
+returning. The [extractor](../dropin/extract/main.blood) shows how to
+write a file or update CRC32 incrementally.
 
 ## Limits
 
@@ -104,17 +116,22 @@ luma alone. The 10-bit planar output uses low bits, little endian.
   PPS in `hvcC`, one complete picture per packet, and an even 8-bit or
   10-bit 4:2:0 picture starting at the top left. Identical in-band
   parameter sets are accepted. Conflicting container and bitstream
-  range flags, changing settings and unsupported profiles fail.
+  range flags, mismatched picture and sequence parameter sets, changing
+  settings and unsupported profiles fail. An absent HEVC range flag
+  implies video range. A contradictory full-range `nclx` flag fails.
 - A hardware session must supply the exact sample format and dimensions
   in two IOSurface-backed planes. Devices and sandbox permissions vary.
   A damaged stream can also be concealed by the system decoder.
 - Both lanes submit work before waiting. Each copies compressed samples
-  for async ownership, submits at most six at a time and uses 24 output
-  slots for reordering. Each output's media PTS is checked before delivery
-  on the edited movie clock. A sparse run starts a fresh session at its
-  random access picture. Preparing a request still walks both sample
-  tables. File mappings, decoder reference pictures and surfaces held by
-  the caller are additional to the output slots.
+  for async ownership, normally six at a time. During a seek a lane with
+  no pending output can extend its batch until it has issued 24 packets,
+  submitted a requested picture or reached 8 MiB of compressed data.
+  Each lane has 24 output slots. The decoder checks each picture's media
+  PTS before delivery on the edited movie clock. A forward jump to an IDR
+  picture reuses the drained session. Other jumps start fresh sessions.
+  Preparing a request still walks both sample tables. File mappings,
+  decoder reference pictures and surfaces held by the caller are
+  additional to the output slots.
 
 ## Reproduce the checks
 
@@ -140,7 +157,9 @@ python3 -Bu dropin/tools/bench_hevc_extract.py --videotoolbox --work build/bench
 ```
 
 The [CPU benchmark protocol](hevc.md#cpu-benchmark) also applies to
-hardware YUV runs. FFmpeg must supply `videotoolbox_vld` frames to
+hardware YUV runs. FFmpeg uses one input decoder thread per track for
+hardware to reduce frame buffering. `--threads` sets the CPU decoder
+thread count for both programs. FFmpeg must supply `videotoolbox_vld` frames to
 `hwdownload` on both tracks. Its sparse selection precedes download.
 `smear-metal` only binds textures and checks clocks, so report it
 separately from file output. macOS process RSS from `wait4` excludes

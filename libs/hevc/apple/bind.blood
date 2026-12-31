@@ -22,7 +22,11 @@ pub shareable extern service Native {
     @target(os = "macos") fn retain(b: Pixel) = "bbvt_retain"
     @target(os = "macos") fn release(b: Pixel) = "bbvt_release"
     @target(os = "macos") fn planar(b: Pixel, mut d: [u8], luma: i32) -> i32 = "bbvt_planar"
+    @target(os = "macos") fn lock(b: Pixel, luma: i32) -> i32 = "bbvt_lock"
+    @target(os = "macos") fn rows(b: Pixel, plane: u64, first: u64, mut d: [u8]) -> i32 = "bbvt_rows"
+    @target(os = "macos") fn unlock(b: Pixel) -> i32 = "bbvt_unlock"
     @target(os = "macos") fn cache() -> Option<CacheHandle> = "bbvt_cache"
+    @target(os = "macos") fn flush_cache(c: CacheHandle) = "bbvt_flush_cache"
     @target(os = "macos") fn drop_cache(c: CacheHandle) = "bbvt_drop_cache"
     @target(os = "macos") fn texture(c: CacheHandle, b: Pixel, plane: u64) -> Option<TextureHandle> = "bbvt_texture"
     @target(os = "macos") fn metal(t: TextureHandle) -> u64 = "bbvt_metal"
@@ -73,15 +77,45 @@ pub fn Frame.close(move f: Frame) needs { Native } {
     std.sync.Shared.release_with(move image) { move b => if std.os.target() is .MacOs { Native.release(b) } }
 }
 
-/// Overwrite a reusable buffer with Y, Cb, Cr, or just Y. This is the only
-/// path that locks a surface for CPU reads. As in hevc.Frame.write, 10-bit
-/// output uses the low bits of little-endian words.
+/// Overwrite a reusable buffer with Y, Cb, Cr, or just Y. As in
+/// hevc.Frame.write, 10-bit output uses the low bits of little-endian words.
 pub fn Frame.planar(f: Frame, mut bytes: Vec<u8>, luma: bool = false) needs { Native } fails { hevc.Bad } {
     let n = f.width * f.height * (if f.depth == 10 { 2 } else { 1 })
     let size = if luma { n } else { n + n / 2 }
-    if bytes.len() != size { bytes = Vec.filled<u8>(size, 0) }
+    if bytes.len() != size { bytes.resize_u8(size, 0) }
     if std.os.target() is .MacOs {
         if Native.planar(f.pixel(), mut bytes, if luma { 1 } else { 0 }) != 0 { return }
+    }
+    fail why()
+}
+
+/// Stream the same planar bytes for a writer or checksum. Each borrowed
+/// slice contains whole rows of one component. Unlock even on a sink error.
+@inline
+pub fn Frame.chunks(f: Frame, mut scratch: Vec<u8>, see: ([u8]) -> () fails E) needs { Native } fails { hevc.Bad, E } {
+    if std.os.target() is .MacOs {
+        let b = f.pixel()
+        if Native.lock(b, 0) == 0 { fail why() }
+        let locked = true
+        defer if locked { let _ = Native.unlock(b) }
+        let row = f.width * (if f.depth == 10 { 2 } else { 1 })
+        let capacity = std.num.min(1048576u64, row * f.height)
+        if scratch.len() < capacity { scratch.resize_u8(capacity, 0) }
+        for plane in 0..3u64 {
+            let width = if plane == 0 { row } else { row / 2 }
+            let height = if plane == 0 { f.height } else { f.height / 2 }
+            let first: u64 = 0
+            while first < height {
+                let count = std.num.min(capacity / width, height - first)
+                let n = count * width
+                if Native.rows(b, plane, first, mut scratch[..n]) == 0 { fail why() }
+                see(scratch[..n])?
+                first += count
+            }
+        }
+        locked = false
+        if Native.unlock(b) == 0 { fail why() }
+        return
     }
     fail why()
 }
@@ -112,9 +146,15 @@ pub fn TextureCache.close(move c: TextureCache) needs { Native } {
     if std.os.target() is .MacOs { Native.drop_cache(handle) }
 }
 
+/// Release unused cache entries, e.g. under memory pressure. Textures
+/// already handed to a command buffer keep their references.
+pub fn TextureCache.flush(mut c: TextureCache) needs { Native } {
+    if std.os.target() is .MacOs { Native.flush_cache(c.handle) }
+}
+
 /// Plane 0 is R8/R16 luma. Plane 1 is half-size RG8/RG16 CbCr. Both
 /// textures are unorm views of the source samples, with no range mapping.
-pub fn TextureCache.plane(c: TextureCache, f: Frame, i: u64) -> Texture needs { Native } fails { hevc.Bad } {
+pub fn TextureCache.plane(mut c: TextureCache, f: Frame, i: u64) -> Texture needs { Native } fails { hevc.Bad } {
     if std.os.target() is .MacOs {
         if Native.texture(c.handle, f.pixel(), i) is .Some(t) {
             Native.retain(f.pixel())
