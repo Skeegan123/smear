@@ -97,35 +97,37 @@ def edit_fixtures(src):
     Path("end.mp4").write_bytes(data)
 
 
+def boxes(data, span, kind):
+    at, end = span
+    while at < end:
+        n, name = struct.unpack_from(">I4s", data, at)
+        assert 8 <= n <= end - at
+        if name == kind:
+            yield at + 8, at + n
+        at += n
+
+
 def double_clock(src, dst):
     """ISO/IEC 14496-12 version-0 mdhd, elst, stts and ctts in our small FFmpeg fixture."""
     data = bytearray(Path(src).read_bytes())
 
-    def boxes(at, end, kind):
-        while at < end:
-            n, name = struct.unpack_from(">I4s", data, at)
-            assert 8 <= n <= end - at
-            if name == kind:
-                yield at + 8, at + n
-            at += n
-
     def twice(at):
         struct.pack_into(">I", data, at, 2 * struct.unpack_from(">I", data, at)[0])
 
-    movie = next(boxes(0, len(data), b"moov"))
-    track = list(boxes(*movie, b"trak"))[2]
-    edts = next(boxes(*track, b"edts"))
-    edit, _ = next(boxes(*edts, b"elst"))
+    movie = next(boxes(data, (0, len(data)), b"moov"))
+    track = list(boxes(data, movie, b"trak"))[2]
+    edts = next(boxes(data, track, b"edts"))
+    edit, _ = next(boxes(data, edts, b"elst"))
     assert data[edit] == 0 and struct.unpack_from(">I", data, edit + 4)[0] == 1
     twice(edit + 12)
-    mdia = next(boxes(*track, b"mdia"))
-    header, _ = next(boxes(*mdia, b"mdhd"))
+    mdia = next(boxes(data, track, b"mdia"))
+    header, _ = next(boxes(data, mdia, b"mdhd"))
     assert data[header] == 0
     twice(header + 12)
     twice(header + 16)
-    stbl = next(boxes(*next(boxes(*mdia, b"minf")), b"stbl"))
+    stbl = next(boxes(data, next(boxes(data, mdia, b"minf")), b"stbl"))
     for name in (b"stts", b"ctts"):
-        at, end = next(boxes(*stbl, name))
+        at, end = next(boxes(data, stbl, name))
         assert data[at] == 0
         for i in range(at + 12, end, 8):
             twice(i)
@@ -153,7 +155,8 @@ def reference(src):
                        for i, f in enumerate(frames)]
         print(src, "track", track, len(frames), "frames, first pts", frames[0]["pts"],
               "scale", scale, "sha256", hashlib.sha256(data).hexdigest())
-    assert refs[0][0][1] != refs[2][0][1]
+    first, second = refs.values()
+    assert first[0][1] != second[0][1]
     return refs
 
 
@@ -164,6 +167,35 @@ def check_pair(src, refs, indices, workers):
     assert rows == [refs[k][i][0] for i in wanted for k in refs], (src, rows[:4])
     for track, frames in refs.items():
         assert (folder / f"track-{track}.yuv").read_bytes() == b"".join(frames[i][1] for i in wanted)
+
+
+def repeated_edits(src, refs):
+    """Use unedited reference frames. FFmpeg can lose references on a jump back to an open GOP."""
+    path = "repeated.mp4"
+    ff("-i", src, "-map", "0", "-c", "copy", "-video_track_timescale", "24000", path)
+    data = bytearray(Path(path).read_bytes())
+    root = (0, len(data))
+    movie = next(boxes(data, root, b"moov"))
+    assert next(boxes(data, root, b"mdat"))[1] <= movie[0]
+    # Half a second per edit. A pause, a backwards jump to a leading B
+    # picture, then a repeat. Grow boxes from the end so offsets stay valid.
+    starts = (48, -1, 21, 48)
+    for track in reversed(list(boxes(data, movie, b"trak"))[::2]):
+        edts = next(boxes(data, track, b"edts"))
+        edit = next(boxes(data, edts, b"elst"))
+        assert edit[1] - edit[0] == 20
+        start = struct.unpack_from(">i", data, edit[0] + 12)[0]
+        entries = b"".join(struct.pack(">IiI", 500, start + i * 1000 if i >= 0 else -1, 65536) for i in starts)
+        for at, _ in (movie, track, edts, edit):
+            length = struct.unpack_from(">I", data, at - 8)[0]
+            struct.pack_into(">I", data, at - 8, length + len(entries) - 12)
+        data[edit[0]:edit[1]] = struct.pack(">II", 0, len(starts)) + entries
+    Path(path).write_bytes(data)
+    points = [(s + i, j * 12000 + i * 1000) for j, s in enumerate(starts) if s >= 0 for i in range(12)]
+    expected = {k: [((i, k, pts, 24000, 320, 192, 8), frames[p][1]) for i, (p, pts) in enumerate(points)]
+                for k, frames in refs.items()}
+    check_pair(path, expected, "all", 3)
+    check_pair(path, expected, [4, 11, 12, 13, 23, 24, 35], 1)
 
 
 def difference(name, a, b):
@@ -261,6 +293,30 @@ def boundaries(src, refs):
     args = ["-v", "error", "-i", src, "-map", "0:v:1", "-vf", "hflip", *raw]
     p = run(SMEAR, *args, env={**NATIVE, "SMEAR_FFMPEG": FFMPEG})
     assert b"ffmpeg does it" in p.stderr and p.stdout == ff(*args)
+    for workers in (0, 65):
+        assert b"threads" in example(src, "bad", [0], workers=workers, error=True)
+    assert not list(Path("bad").iterdir())
+
+
+def different_lenses(src):
+    # Audio first, different dimensions and independent keyframe cadences.
+    name = "different.mov"
+    ff("-i", src, "-map", "0:a", "-map", "0:v:0", "-map", "0:v:1", "-c", "copy", "-c:v:1", "libx265",
+       "-filter:v:1", "scale=256:160,setsar=1", "-tag:v", "hvc1", "-video_track_timescale", "24000",
+       "-x265-params:v:1", "pools=1:frame-threads=1:keyint=16:min-keyint=16:scenecut=0:bframes=2:b-adapt=0:log-level=error", name)
+    refs = reference(name)
+    assert list(refs) == [1, 2] and [v[0][0][4:6] for v in refs.values()] == [(320, 192), (256, 160)]
+    check_pair(name, refs, [0, 15, 16, 23, 24, 47, 48, 77, 101, 119], 3)
+    example(name, "bad", [0], "stack", error=True)
+    example(name, "resized", [0], "stack", "128x80")
+    stack = Path("resized/stack.rgba").read_bytes()
+    assert len(stack) == 2 * 128 * 80 * 4
+    for i, frames in enumerate(refs.values()):
+        args = ["-i", name, "-map", f"0:v:{i}"]
+        assert native(*args, "-f", "rawvideo", "-") == b"".join(row[1] for row in frames)
+        native(*args, "-vf", "scale=128:80", "-frames:v", "1", f"half-{i}.png")
+        rgba = ff("-i", f"half-{i}.png", "-pix_fmt", "rgba", "-f", "rawvideo", "-")
+        assert rgba == stack[i*len(rgba):(i+1)*len(rgba)]
 
 
 def main():
@@ -289,7 +345,10 @@ def main():
         ff("-ss", start, "-i", src, "-map", "0", "-c", "copy", "-avoid_negative_ts", "disabled",
            "-video_track_timescale", "24000", "-movflags", "+faststart", path)
     double_clock(src, "clock.mp4")
-    for name in (src, "delay.mov", "trim.mp4", "fraction.mp4", "end.mp4", "clock.mp4", "ten.mp4", "vfr.mp4", "full.mp4"):
+    ff("-i", src, "-map", "0", "-c", "copy", "-movflags", "+negative_cts_offsets", "negative.mp4")
+    ff("-i", src, "-map", "0", "-c", "copy", "-movflags", "empty_moov+default_base_moof+frag_keyframe", "fragments.mp4")
+    for name in (src, "delay.mov", "trim.mp4", "fraction.mp4", "end.mp4", "clock.mp4",
+                 "ten.mp4", "vfr.mp4", "full.mp4", "negative.mp4", "fragments.mp4"):
         refs = reference(name)
         check_pair(name, refs, "all", 3)
         check_pair(name, refs, [i for i in SPARSE if i < len(refs[0])], 1)
@@ -307,6 +366,8 @@ def main():
                 assert Path(f"bt709/track-{track}.gray").read_bytes() == gray
                 assert difference(f"BT.709 gray {lens}", gray, ff(*args)) <= 1
         if name == src:
+            repeated_edits(src, refs)
+            different_lenses(src)
             pixels(src, refs)
             boundaries(src, refs)
             example(src, "crc", [2, 86, 118], "crc32")

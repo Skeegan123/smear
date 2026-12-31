@@ -66,9 +66,10 @@ fn read_pair(fd: std.os.Fd, outputs: [std.os.Fd], wanted: [u64]) needs { std.sys
   comparisons below. Non-unit edit rates are rejected.
 - Before decoding a pair, the complete timelines must match in count and
   time, including unrequested indices. Duplicate or backwards times, an
-  incomplete track, an out-of-range request and a missing decoded picture
-  fail with `hevc.Bad`. A later decoding or output error can follow earlier
-  callbacks. Discard partial output on error.
+  incomplete track, a partial composition offset table, an out-of-range
+  request and a missing decoded picture fail with `hevc.Bad`. A later
+  decoding or output error can follow earlier callbacks. Discard partial
+  output on error.
 - A sparse run begins at the preceding sync sample in display order. This
   keeps leading B pictures that need references from before a CRA. Runs
   overlap or join in decode order and stop after the furthest needed packet.
@@ -129,7 +130,12 @@ Use Blood 0.0.25 and separate FFmpeg and ffprobe binaries on PATH. The
 synthetic check makes two distinct x265 streams around an AAC stream,
 including open GOPs and B pictures. It compares decoded bytes and integer
 timestamps, checks scaled pixel differences separately and exercises
-intact fallback. Native subprocesses receive only `PATH=/nonexistent` and
+intact fallback. Cases include unequal dimensions and key intervals,
+different time bases, variable frame durations, negative composition
+offsets and fragmented MP4. On repeated edits FFmpeg can lose references
+when jumping back into an open GOP. That case uses the explicit edit clocks
+and frames from a complete FFmpeg decode of the unedited source.
+Native subprocesses receive only `PATH=/nonexistent` and
 `SMEAR_SAY=1`. See also the [CLI subset](dropin.md#select-one-hevc-track).
 
 ```sh
@@ -141,8 +147,9 @@ python3 -B dropin/tools/test_hevc_extract.py
 python3 -B dropin/tools/check_hevc_pair.py --full "$CAMERA"
 ```
 
-The local check compares sparse YUV bytes, first-frame RGB and gray, and
-384x384 PNG pixels. With `--full` it compares the frame count, time base,
+The local check compares sparse YUV bytes, first-frame RGB and gray,
+384x384 PNG pixels and the order and alpha of stacked RGBA output.
+With `--full` it compares the frame count, time base,
 every display timestamp and each raw frame's CRC32 against an independent
 FFmpeg decode. It reads the source in place and removes temporary outputs.
 
