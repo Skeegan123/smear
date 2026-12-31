@@ -37,6 +37,29 @@ In an HEVC/AAC/HEVC file the two ordinals resolve to 0 and 2. No remux or
 external program is involved. A pair stays in encoded track order, without
 guessing which side faces forward.
 
+### Colour metadata
+
+When converting a decoded frame, read the sequence parameter set for
+**that track**. `hevc.Sequence.read` accepts an unescaped SPS including
+the two-byte unit header. The returned sequence exposes the following
+HEVC Annex E fields without altering the decoded samples.
+
+| Field | Meaning when present | Default when absent |
+| --- | --- | --- |
+| `full_range` | Full or video range | `.None`, implying video range |
+| `primaries`, `transfer` | Colour primaries and transfer characteristics | 2, unspecified |
+| `matrix` | Matrix coefficients, e.g. 1 for BT.709 | `.None` |
+| `chroma_location` | Top and bottom field sample locations, in that order | `.None` |
+
+Check `signal_complete` before using these values. It is false if a
+malformed VUI prevented the decoder from reading the fields above.
+The decoder still accepts some old encoder output with incomplete
+display information. An absent VUI is valid and yields the defaults.
+The sequence describes the bitstream only. Check any MOV colour tags
+separately. Keep the matrix independent of the range and picture size.
+
+### Read selected pairs
+
 This caller borrows an open input and two output descriptors. It writes
 native YUV to each output and prints the clock of each picture on stdout.
 Run it under `std.sys.Host` and `std.tasks.PoolTasks`. Pass e.g. `[0, 7, 91]`
