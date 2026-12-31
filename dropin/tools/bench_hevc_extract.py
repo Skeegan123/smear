@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Linux CPU wall time, RSS and disk use for the same two raw HEVC outputs.
+"""Linux or macOS wall time, RSS and disk use for two raw HEVC outputs.
 
 Run from the repository root. See docs/hevc.md for the protocol. Each trial
 includes all child processes and their file writes. Checks run after timing.
@@ -14,6 +14,7 @@ from pathlib import Path
 import platform
 import statistics
 import subprocess
+import sys
 import tempfile
 import time
 
@@ -31,20 +32,24 @@ def hashes(paths):
 
 def commands(engine, source, threads, selected, output):
     """Seek once per group for ff-seek. ff-select reads from the beginning."""
-    if engine == "smear":
+    if engine.startswith("smear"):
         indices = ",".join(map(str, selected)) if selected else "all"
-        return [[EXTRACT, source, "pair", indices, "yuv", "native", threads, output]]
+        flags = [] if engine == "smear" else ["--hwaccel", "videotoolbox"]
+        form = "metal" if engine == "smear-metal" else "yuv"
+        return [[EXTRACT, *flags, source, "pair", indices, form, "native", threads, output]]
+    hardware = engine.startswith("ff-vt-")
+    seek = engine.endswith("-seek")
     groups = [(0, selected)]
-    if engine == "ff-seek":
+    if seek:
         groups = [(sec, [i % 24 for i in frames])
                   for sec, frames in itertools.groupby(selected, key=lambda i: i // 24)]
     jobs = []
     for k, (second, frames) in enumerate(groups):
-        cmd = [FFMPEG, "-nostdin", "-v", "error", "-xerror", "-filter_threads", 1,
-               "-hwaccel", "none", "-threads:v", threads]
+        accel = ["-hwaccel", "videotoolbox", "-hwaccel_output_format", "videotoolbox_vld"] if hardware else ["-hwaccel", "none"]
+        cmd = [FFMPEG, "-nostdin", "-v", "error", "-xerror", "-filter_threads", 1, *accel, "-threads:v", threads]
         if second:
             cmd.extend(["-ss", second])
-        if engine == "ff-seek":
+        if seek:
             # Stop reading after this selection, even if the other output
             # is still draining. Check open-GOP leading pictures against
             # the full sequential decode below.
@@ -52,9 +57,17 @@ def commands(engine, source, threads, selected, output):
         cmd.extend(["-i", source])
         for ordinal, track in enumerate((0, 2)):
             cmd.extend(["-map", f"0:v:{ordinal}"])
+            filters = []
             if frames:
                 expr = "+".join(f"eq(n\\,{i})" for i in frames)
-                cmd.extend(["-vf", "select=" + expr, "-frames:v", len(frames)])
+                filters.append("select=" + expr)
+                cmd.extend(["-frames:v", len(frames)])
+            if hardware:
+                # Keep unselected frames on the device. hwdownload requires a
+                # hardware frame. A software fallback cannot satisfy this graph.
+                filters.extend(["hwdownload", "format=nv12"])
+            if filters:
+                cmd.extend(["-vf", ",".join(filters)])
             cmd.extend(["-fps_mode", "passthrough", "-c:v", "rawvideo", "-pix_fmt", "yuv420p",
                         "-threads:v", 1, "-f", "rawvideo", output / f"track-{track}-{k}.yuv"])
         jobs.append(cmd)
@@ -64,6 +77,8 @@ def commands(engine, source, threads, selected, output):
 def busy_time():
     # Linux CPU seconds across the host. This includes the timed child.
     # Exclude idle and iowait. Guest time is already counted in user time.
+    if sys.platform == "darwin":
+        return None
     with open("/proc/stat") as f:
         ticks = list(map(int, f.readline().split()[1:9]))
     return (sum(ticks[:3]) + sum(ticks[5:])) / os.sysconf("SC_CLK_TCK")
@@ -71,19 +86,20 @@ def busy_time():
 
 def measure(jobs, native, log):
     usage = []
-    with log.open("wb") as out:
+    with log.open("wb") as out, log.with_suffix(".log").open("wb") as err:
         before = busy_time()
         start = time.perf_counter()
         for cmd in jobs:
-            with subprocess.Popen(cmd, env=NATIVE if native else None, stdout=out) as child:
+            with subprocess.Popen(cmd, env=NATIVE if native else None, stdout=out, stderr=err) as child:
                 _, status, stats = os.wait4(child.pid, 0)
                 child.returncode = os.waitstatus_to_exitcode(status)
                 if child.returncode:
-                    raise subprocess.CalledProcessError(child.returncode, cmd)
+                    raise RuntimeError((cmd, child.returncode, log.with_suffix(".log").read_text()[-1500:]))
                 usage.append(stats)
         wall = time.perf_counter() - start
-        busy = busy_time() - before
-    return dict(seconds=wall, host_busy_seconds=busy, peak_kib=max(u.ru_maxrss for u in usage),
+        busy = busy_time() - before if before is not None else None
+    peak = max(u.ru_maxrss for u in usage)
+    return dict(seconds=wall, host_busy_seconds=busy, peak_kib=peak // 1024 if sys.platform == "darwin" else peak,
                 cpu_seconds=sum(u.ru_utime + u.ru_stime for u in usage),
                 read_blocks=sum(u.ru_inblock for u in usage), written_blocks=sum(u.ru_oublock for u in usage))
 
@@ -93,14 +109,23 @@ def trial(options, engine, source, indices, reference, sample):
         out = Path(folder)
         log = out / "clocks.csv"
         jobs = [list(map(str, job)) for job in commands(engine, source, options.threads, indices, out)]
-        result = measure(jobs, engine == "smear", log)
+        result = measure(jobs, engine.startswith("smear"), log)
         expected = indices or list(range(options.seconds * 24))
         w, h = map(int, options.size.split("x"))
-        if engine == "smear":
+        if engine.startswith("smear"):
+            result["route"] = route = log.with_suffix(".log").read_text()
+            if engine != "smear":
+                for k in (0, 2):
+                    assert f"VideoToolbox hardware verified, track {k}," in route and "CPU" not in route, route
             with log.open() as f:
                 rows = list(csv.reader(f))
             assert [tuple(map(int, r)) for r in rows[1:]] == [
                 (i, k, i * 1000, 24000, w, h, 8) for i in expected for k in (0, 2)]
+        if engine == "smear-metal":
+            assert "Metal luma and chroma textures verified" in route
+            assert not list(out.glob("*.yuv"))
+            return dict(result, engine=engine, commands=jobs, csv_bytes=log.stat().st_size, raw_bytes=0,
+                        allocated_bytes=sum(p.stat().st_blocks * 512 for p in out.iterdir()))
         digest, picked = [], {mode: [] for mode in sample}
         for k in (0, 2):
             files = sorted(out.glob(f"track-{k}*.yuv"))
@@ -133,8 +158,11 @@ def main():
     parser.add_argument("--preset", default="ultrafast")
     parser.add_argument("--threads", type=int, default=3, help="decoder threads per track")
     parser.add_argument("--trials", type=int, default=6)
+    parser.add_argument("--videotoolbox", action="store_true", help="add Smear and FFmpeg hardware runs on macOS")
     args = parser.parse_args()
     assert args.seconds >= 3 and args.trials >= 1 and FFMPEG
+    if args.videotoolbox and sys.platform != "darwin":
+        parser.error("--videotoolbox requires macOS")
     args.work.mkdir(parents=True)
     source = args.work / "dual.mp4"
     start = time.perf_counter()
@@ -147,25 +175,32 @@ def main():
                   input_allocated_bytes=source.stat().st_blocks * 512,
                   source_sha256=hashes([source]), binary_sha256=hashes([EXTRACT]), **samples,
                   platform=platform.platform(), ffmpeg=run(FFMPEG, "-version").stdout.decode().splitlines()[0],
-                  cpu=next(line.split(":")[1].strip() for line in Path("/proc/cpuinfo").read_text().splitlines()
-                           if line.startswith("model name")), affinity=sorted(os.sched_getaffinity(0)), trials=[])
+                  trials=[])
+    if sys.platform == "darwin":
+        report.update(cpu=run("sysctl", "-n", "machdep.cpu.brand_string").stdout.decode().strip(), cores=os.cpu_count())
+    else:
+        report.update(cpu=next(line.split(":")[1].strip() for line in Path("/proc/cpuinfo").read_text().splitlines()
+                               if line.startswith("model name")), affinity=sorted(os.sched_getaffinity(0)))
     print(f"Setup {setup:.3f}s, {source.stat().st_size} input bytes, selections {samples}")
     picked = {}
     for mode, indices in (("dense", []), *samples.items()):
         engines = ["ff-select", "smear", "ff-seek"] if indices else ["ff-decode", "smear"]
+        if args.videotoolbox:
+            engines += ["ff-vt-select", "smear-vt", "ff-vt-seek"] if indices else ["ff-vt-decode", "smear-vt"]
+            engines += ["smear-metal"]  # surface bindings only, reported separately
         reference = picked.get(mode)
-        # Warm each engine. Reverse every other round and rotate through
-        # all three starting positions in the sparse case.
+        # Warm each engine. Reverse every other round and rotate the start.
         for cycle in range(args.trials + 1):
-            shift = ((cycle - 1) // 2) % 3 if cycle and indices else 0
+            shift = ((cycle - 1) // 2) % len(engines) if cycle else 0
             order = engines[shift:] + engines[:shift]
             if cycle % 2:
                 order.reverse()
             for engine in order:
                 row = trial(args, engine, source, indices, reference, samples if not reference else {})
-                if row["picked"]:
+                if row.get("picked"):
                     picked = row["picked"]
-                reference = row["sha256"]
+                if "sha256" in row:
+                    reference = row["sha256"]
                 row.update(mode=mode, round=cycle)
                 report["trials"].append(row)
                 print(mode, cycle, engine, f"{row['seconds']:.4f}s, {row['peak_kib']/1024:.1f} MiB", flush=True)

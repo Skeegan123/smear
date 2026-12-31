@@ -24,6 +24,11 @@ def call(*args):
     if args[0] == SMEAR:
         assert b"done by smear" in p.stderr and b"ffmpeg" not in p.stderr
         print(p.stderr.decode().strip())
+    if args[0] == EXTRACT and "--hwaccel" in args:
+        assert p.stderr.count(b"VideoToolbox hardware verified") == 2 and b"CPU" not in p.stderr
+        if "metal" in args:
+            assert b"Metal luma and chroma textures verified" in p.stderr
+        print(p.stderr.decode().strip())
     return p.stdout
 
 
@@ -40,7 +45,7 @@ def compare(label, a, b, limit):
     assert total / len(a) <= limit
 
 
-def check(src, out, full):
+def check(src, out, full, videotoolbox=False):
     info = json.loads(call(PROBE, "-v", "error", "-select_streams", "v", "-show_packets", "-show_entries",
                            "stream=index,width,height,pix_fmt,time_base:packet=stream_index,pts,flags", "-of", "json", src))
     streams = info["streams"][:2]
@@ -58,8 +63,9 @@ def check(src, out, full):
     print(f"Dual {w}x{h} {pix}, {n} frames per track, clock {base}, indices {indices}", flush=True)
 
     def extract(selected, kind, size="native"):
-        rows = call(EXTRACT, src, "pair", selected, kind, size, 3, out)
-        wanted = range(n) if selected == "all" else indices
+        flags = ["--hwaccel", "videotoolbox"] if videotoolbox else []
+        rows = call(EXTRACT, *flags, src, "pair", selected, kind, size, 3, out)
+        wanted = range(n) if selected == "all" else [int(i) for i in selected.split(",")]
         assert [tuple(map(int, r)) for r in list(csv.reader(rows.decode().splitlines()))[1:]] == [
             (i, k, times[i], scale, w, h, 8) for i in wanted for k in tracks]
 
@@ -87,6 +93,11 @@ def check(src, out, full):
                 assert not expected.read(1)
             ref.unlink()
     print("Exact sparse bytes and timestamps", stride * 2 * len(indices), flush=True)
+    if videotoolbox:
+        extract(wanted, "metal")
+        for fmt in ("rgb24", "gray"):
+            extract("0", fmt)
+        extract("0", "png", "384x384")
     extract(wanted, "stack", "384x384")
     stack = (out / "stack.rgba").read_bytes()
     pixels = 384 * 384
@@ -100,9 +111,13 @@ def check(src, out, full):
             if fmt == pix:
                 assert len(actual) == stride and actual == expected
             else:
+                if videotoolbox:
+                    assert (out / f"track-{tracks[lens]}.{fmt}").read_bytes() == actual
                 compare(f"track {lens} {fmt}", actual, expected, 1)
         png = out / f"{lens}.png"
         call(SMEAR, "-v", "error", *head, "-vf", "scale=384:384", png)
+        if videotoolbox:
+            assert (out / f"track-{tracks[lens]}-0.png").read_bytes() == png.read_bytes()
         rgb = ["-f", "rawvideo", "-pix_fmt", "rgb24", "-"]
         png_pixels = call(*ff, "-i", png, *rgb)
         half = stack[lens * 4 * pixels:(lens + 1) * 4 * pixels]
@@ -130,7 +145,8 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("source", type=Path)
     parser.add_argument("--full", action="store_true")
+    parser.add_argument("--videotoolbox", action="store_true", help="require two hardware sessions and check Metal textures")
     opts = parser.parse_args()
     with tempfile.TemporaryDirectory(dir="build") as folder:
-        check(opts.source.resolve(strict=True), Path(folder), opts.full)
+        check(opts.source.resolve(strict=True), Path(folder), opts.full, opts.videotoolbox)
     print("PASS local pair")

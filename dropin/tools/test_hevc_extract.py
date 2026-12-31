@@ -10,6 +10,7 @@ from pathlib import Path
 import shutil
 import struct
 import subprocess
+import sys
 import tempfile
 import zlib
 
@@ -17,6 +18,8 @@ FFMPEG = shutil.which("ffmpeg")
 PROBE = shutil.which("ffprobe")
 SMEAR = Path("build/smear").resolve()
 EXTRACT = Path("build/smear-extract").resolve()
+RETAIN = Path("build/hevc-retain").resolve()
+EXTRACT_FLAGS = []
 # No path to ffmpeg or ffprobe, no inherited overrides. 'ours' permits fallback.
 NATIVE = {"PATH": "/nonexistent", "SMEAR_SAY": "1"}
 SPARSE = [0, 2, 21, 22, 23, 24, 25, 26, 46, 72, 97, 107]
@@ -30,6 +33,10 @@ def run(*args, env=None, error=False):
 
 
 def ff(*args):
+    # The elst mutations below use milliseconds. Newer muxers may otherwise
+    # pick a different movie clock even with a fixed video_track_timescale.
+    if str(args[-1]).endswith((".mp4", ".mov")):
+        args = (*args[:-1], "-movie_timescale", 1000, args[-1])
     return run(FFMPEG, "-nostdin", "-v", "error", "-xerror", *args).stdout
 
 
@@ -44,13 +51,113 @@ def native(*args):
 def example(src, folder, selection="all", form="yuv", size="native", which="pair", workers=3, error=False):
     Path(folder).mkdir(exist_ok=True)
     indices = selection if isinstance(selection, str) else ",".join(map(str, selection))
-    p = run(EXTRACT, src, which, indices, form, size, workers, folder, env=NATIVE, error=error)
+    p = run(EXTRACT, *EXTRACT_FLAGS, src, which, indices, form, size, workers, folder, env=NATIVE, error=error)
     if error:
         assert p.returncode == 1 and p.stderr.startswith(b"smear-extract:"), p.stderr
         assert not p.stdout, "unexpected clocks before the first completed selection"
         print(src, which, indices, "rejected:", p.stderr.decode().strip())
         return p.stderr
-    return [tuple(map(int, r)) for r in list(csv.reader(p.stdout.decode().splitlines()))[1:]]
+    rows = [tuple(map(int, r)) for r in list(csv.reader(p.stdout.decode().splitlines()))[1:]]
+    if EXTRACT_FLAGS:
+        for k in {r[1] for r in rows}:
+            assert f"VideoToolbox hardware verified, track {k}," in p.stderr.decode(), p.stderr
+        assert b"CPU" not in p.stderr
+        if form == "metal":
+            assert b"Metal luma and chroma textures verified" in p.stderr and not list(Path(folder).iterdir())
+    return rows
+
+
+def decoder_choice(src, refs):
+    wanted = [0, 1, 5, 23, 24, 47, 73, 119]
+    expected = [refs[k][i][0] for i in wanted for k in refs]
+    for mode in ("none", "auto"):
+        folder = Path(f"choice-{mode}")
+        folder.mkdir()
+        p = run(EXTRACT, "--hwaccel", mode, src, "pair", ",".join(map(str, wanted)),
+                "yuv", "native", 3, folder, env=NATIVE)
+        assert [tuple(map(int, r)) for r in list(csv.reader(p.stdout.decode().splitlines()))[1:]] == expected
+        if mode == "none" or sys.platform != "darwin":
+            assert b"native CPU HEVC" in p.stderr
+        elif EXTRACT_FLAGS:
+            assert p.stderr.count(b"VideoToolbox hardware verified") == 2
+        for k in refs:
+            assert (folder / f"track-{k}.yuv").read_bytes() == b"".join(refs[k][i][1] for i in wanted)
+    folder = Path("mode-errors")
+    folder.mkdir()
+    for mode in (["invalid"] if sys.platform == "darwin" else ["invalid", "videotoolbox"]):
+        p = run(EXTRACT, "--hwaccel", mode, src, "pair", "0", "yuv", "native", 3, folder, env=NATIVE, error=True)
+        assert p.returncode == 1 and not p.stdout and not list(folder.iterdir())
+        if mode == "videotoolbox":
+            assert b"requires macOS" in p.stderr and b"CPU" not in p.stderr
+    if EXTRACT_FLAGS:
+        assert example(src, "metal", wanted, "metal") == expected
+        for mode, size in (("none", "native"), ("auto", "native"), ("videotoolbox", "160x96")):
+            p = run(EXTRACT, "--hwaccel", mode, src, "pair", "0", "metal", size, 3, folder,
+                    env=NATIVE, error=True)
+            assert not p.stdout and b"metal needs" in p.stderr and not list(folder.iterdir())
+        # Errors after beginning output must never restart on the CPU.
+        (folder / "track-2-1.png").write_bytes(b"keep")
+        p = run(EXTRACT, "--hwaccel", "auto", src, "pair", "0,1", "png", "native", 3, folder, env=NATIVE, error=True)
+        assert p.returncode == 1 and p.stderr.count(b"hardware verified") == 2 and b"CPU" not in p.stderr
+        assert [tuple(map(int, r)) for r in list(csv.reader(p.stdout.decode().splitlines()))[1:]] == expected[:2]
+        assert (folder / "track-2-1.png").read_bytes() == b"keep" and not (folder / "track-0-1.png").exists()
+        # Corrupt the size of a late NAL on the second lens. Earlier pairs
+        # can be complete. A failed hardware decode must not replay them.
+        packets = json.loads(run(PROBE, "-v", "error", "-select_streams", "v:1", "-show_packets",
+                                 "-show_entries", "packet=pos", "-of", "json", src).stdout)["packets"]
+        damaged = bytearray(Path(src).read_bytes())
+        struct.pack_into(">I", damaged, int(packets[85]["pos"]), 0xffffffff)
+        Path("late-error.mp4").write_bytes(damaged)
+        p = run(EXTRACT, "--hwaccel", "auto", "late-error.mp4", "pair", "all", "yuv", "native", 3,
+                folder, env=NATIVE, error=True)
+        rows = [tuple(map(int, r)) for r in list(csv.reader(p.stdout.decode().splitlines()))[1:]]
+        assert p.returncode == 1 and b"longer" in p.stderr and b"CPU" not in p.stderr
+        assert 0 < len(rows) < 2 * len(refs[0]) and len(rows) % 2 == 0
+        complete = range(len(rows) // 2)
+        assert rows == [refs[k][i][0] for i in complete for k in refs]
+        for k in refs:
+            assert (folder / f"track-{k}.yuv").read_bytes() == b"".join(refs[k][i][1] for i in complete)
+    print("PASS explicit decoder choice and fallback boundaries")
+
+
+def conflicting_range(src, refs):
+    # A container declaring a different range to the bitstream makes it
+    # unsafe to request a particular VideoToolbox pixel format. The CPU
+    # decoder can still deliver the original, unconverted samples.
+    data = bytearray(Path(src).read_bytes())
+    assert data.count(b"nclx") == 2
+    data[data.rindex(b"nclx") + 10] ^= 128
+    path = Path("conflict.mp4")
+    path.write_bytes(data)
+    out = Path("conflict")
+    out.mkdir()
+    if EXTRACT_FLAGS:
+        assert b"disagree" in example(path, out, [0], error=True)
+        assert not list(out.iterdir())
+    p = run(EXTRACT, "--hwaccel", "auto", path, "pair", "0", "yuv", "native", 3, out, env=NATIVE)
+    assert b"using CPU" in p.stderr and b"native CPU HEVC" in p.stderr
+    assert [tuple(map(int, r)) for r in list(csv.reader(p.stdout.decode().splitlines()))[1:]] == [
+        refs[k][0][0] for k in refs]
+    for k in refs:
+        assert (out / f"track-{k}.yuv").read_bytes() == refs[k][0][1]
+    print("PASS mismatched sample range and automatic CPU fallback before output")
+
+
+def converted_ten_bit(src):
+    # The hardware download must unpack P010 into the same samples used
+    # by both the luma-only and full-colour CPU conversion paths.
+    for form in ("gray", "rgb24", "png", "stack"):
+        gpu = Path("hardware-" + form)
+        cpu = Path("cpu-" + form)
+        indices = [0, 1, 23]
+        rows = example(src, gpu, indices, form, "160x96")
+        cpu.mkdir()
+        p = run(EXTRACT, "--hwaccel", "none", src, "pair", "0,1,23", form, "160x96", 3, cpu, env=NATIVE)
+        assert rows == [tuple(map(int, r)) for r in list(csv.reader(p.stdout.decode().splitlines()))[1:]]
+        assert sorted(f.name for f in gpu.iterdir()) == sorted(f.name for f in cpu.iterdir())
+        for path in gpu.iterdir():
+            assert path.read_bytes() == (cpu / path.name).read_bytes()
+    print("PASS 10-bit hardware and CPU converted outputs")
 
 
 def generate(path, size="320x192", duration=5, preset="fast", pix="yuv420p", key=24, extra=()):
@@ -269,6 +376,8 @@ def pixels(src, refs):
 def boundaries(src, refs):
     ff("-i", src, "-map", "0:a", "-map", "0:v:1", "-c", "copy", "one.mov")
     want = refs[2][0][1]
+    assert example("one.mov", "only", [0], which="0") == [(0, 1, 0, 24000, 320, 192, 8)]
+    assert Path("only/track-1.yuv").read_bytes() == want
     raw = ["-frames:v", "1", "-pix_fmt", "yuv420p", "-f", "rawvideo", "-"]
     for flags in ([], ["-map", "0:v"], ["-map", "0:v:0"]):
         assert native("-i", "one.mov", *flags, *raw) == want
@@ -326,6 +435,11 @@ def boundaries(src, refs):
     args = ["-v", "error", "-i", src, "-map", "0:v:1", "-vf", "hflip", *raw]
     p = run(SMEAR, *args, env={**NATIVE, "SMEAR_FFMPEG": FFMPEG})
     assert b"ffmpeg does it" in p.stderr and p.stdout == ff(*args)
+    # The separate native caller takes --hwaccel. FFmpeg's -hwaccel
+    # continues to reach the user's configured FFmpeg unchanged.
+    args = ["-hwaccel", "videotoolbox", "-i", src, "-map", "0:v:1", *raw]
+    p = run(SMEAR, *args, env={**NATIVE, "SMEAR_FFMPEG": "/bin/echo"})
+    assert p.stdout.decode() == " ".join(args) + "\n" and b"ffmpeg does it" in p.stderr
     for workers in (0, 65):
         assert b"threads" in example(src, "bad", [0], workers=workers, error=True)
     assert not list(Path("bad").iterdir())
@@ -339,7 +453,7 @@ def boundaries(src, refs):
     # have files and clocks from this extraction.
     existing = Path("bad/track-2-1.png")
     existing.write_bytes(b"keep")
-    p = run(EXTRACT, src, "pair", "0,1", "png", "native", 3, "bad", env=NATIVE, error=True)
+    p = run(EXTRACT, *EXTRACT_FLAGS, src, "pair", "0,1", "png", "native", 3, "bad", env=NATIVE, error=True)
     assert p.returncode == 1 and existing.read_bytes() == b"keep" and not Path("bad/track-0-1.png").exists()
     assert [tuple(map(int, r)) for r in list(csv.reader(p.stdout.decode().splitlines()))[1:]] == [
         refs[k][0][0] for k in refs]
@@ -370,7 +484,10 @@ def different_lenses(src):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--work", type=Path, help="fresh directory for synthetic files")
+    parser.add_argument("--videotoolbox", action="store_true", help="require actual hardware for every indexed extraction")
     args = parser.parse_args()
+    if args.videotoolbox:
+        EXTRACT_FLAGS.extend(["--hwaccel", "videotoolbox"])
     assert FFMPEG and PROBE
     print(run(FFMPEG, "-version").stdout.decode().splitlines()[0])
     print(run(PROBE, "-version").stdout.decode().splitlines()[0])
@@ -385,7 +502,9 @@ def main():
     edit_fixtures(src)
     generate("ten.mp4", duration=2, pix="yuv420p10le")
     generate("vfr.mp4", duration=3, extra=("-vf", r"select=not(eq(mod(n\,5)\,1))", "-fps_mode:v", "vfr"))
-    generate("full.mp4", duration=1, extra=("-color_range", "pc", "-colorspace", "bt709"))
+    full = ("-color_range", "pc", "-colorspace", "bt709", "-movflags", "+write_colr")
+    generate("full.mp4", duration=1, extra=full)
+    generate("ten-full.mp4", duration=1, pix="yuv420p10le", extra=full)
     for path, first in [("delay.mov", "0"), ("mismatch.mp4", "1")]:
         ff("-itsoffset", "0.5", "-i", src, "-i", src, "-map", first + ":v:0", "-map", "1:a", "-map", "0:v:1",
            "-c", "copy", "-video_track_timescale", "24000", "-movflags", "+faststart", path)
@@ -396,8 +515,13 @@ def main():
     ff("-i", src, "-map", "0", "-c", "copy", "-movflags", "+negative_cts_offsets", "negative.mp4")
     ff("-i", src, "-map", "0", "-c", "copy", "-movflags", "empty_moov+default_base_moof+frag_keyframe", "fragments.mp4")
     for name in (src, "delay.mov", "trim.mp4", "fraction.mp4", "end.mp4", "clock.mp4",
-                 "ten.mp4", "vfr.mp4", "full.mp4", "negative.mp4", "fragments.mp4"):
+                 "ten.mp4", "vfr.mp4", "full.mp4", "ten-full.mp4", "negative.mp4", "fragments.mp4"):
         refs = reference(name)
+        if EXTRACT_FLAGS and name in (src, "ten.mp4", "full.mp4", "ten-full.mp4"):
+            # The demo downloads the first pair after both decoders,
+            # the file mapping and the input descriptor are gone.
+            assert run(RETAIN, name, env=NATIVE).stdout == b"".join(refs[k][0][1] for k in refs)
+            print(name, "PASS retained surfaces")
         check_pair(name, refs, "all", 3)
         check_pair(name, refs, [i for i in SPARSE if i < len(refs[0])], 1)
         if name in ("fraction.mp4", "end.mp4"):
@@ -406,7 +530,10 @@ def main():
         if name == "vfr.mp4":
             times = [row[0][2] for row in refs[0]]
             assert len(set(b - a for a, b in zip(times, times[1:]))) > 1
+        if name == "ten.mp4" and EXTRACT_FLAGS:
+            converted_ten_bit(name)
         if name == "full.mp4":
+            conflicting_range(name, refs)
             example(name, "bt709", [0], "gray")
             for lens, track in enumerate(refs):
                 args = ["-i", name, "-map", f"0:v:{lens}", "-frames:v", "1", "-pix_fmt", "gray", "-f", "rawvideo", "-"]
@@ -414,6 +541,7 @@ def main():
                 assert Path(f"bt709/track-{track}.gray").read_bytes() == gray
                 assert difference(f"BT.709 gray {lens}", gray, ff(*args)) <= 1
         if name == src:
+            decoder_choice(src, refs)
             repeated_edits(src, refs)
             different_lenses(src)
             pixels(src, refs)
@@ -422,7 +550,7 @@ def main():
             for k in refs:
                 assert list(map(int, Path(f"crc/track-{k}.crc32").read_text().splitlines())) == [
                     zlib.crc32(refs[k][i][1]) for i in [2, 86, 118]]
-    print("PASS native HEVC extraction")
+    print("PASS native HEVC extraction", *EXTRACT_FLAGS)
 
 
 if __name__ == "__main__":

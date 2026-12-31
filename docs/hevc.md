@@ -25,6 +25,10 @@ Other packages get pictures one after the other from `hevc.Video.next`; the head
 
 ## Indexed extraction
 
+For hardware HEVC decoding on macOS, see
+[VideoToolbox and Metal](hevc-apple.md). Both paths use the same timing
+checks and sparse selection rules. The default is CPU decoding.
+
 Use [`hevc.extract`](../libs/hevc/extract.blood) with **one or two absolute
 track indices** in file order. Resolve a zero-based video ordinal with
 `hevc.video_track(movie, ordinal)`. This counts all video codecs and skips
@@ -115,12 +119,14 @@ build/smear-extract dual.mp4 pair 0,7,91 stack 384x384 3 build/preview
 build/smear-extract dual.mp4 1 7 png 384x384 2 build/one
 ```
 
-The arguments are `INPUT N|pair all|I,J,... FORMAT native|WxH THREADS DIRECTORY`.
+The arguments are `[--hwaccel none|auto|videotoolbox] INPUT N|pair all|I,J,... FORMAT native|WxH THREADS DIRECTORY`.
 `N` is a video ordinal. `pair` selects ordinals 0 and 1. Create an empty
 directory first. The example checks both output names before creating
 a pair and refuses existing files. Its CSV on stdout reports
 `index,track,pts,timescale,width,height,depth` for the **source** frames
-after writing all selected tracks for that index. It never falls back.
+after writing all selected tracks for that index. Only `auto` can retry
+on the CPU and only before the first output callback. The caller never
+runs an external decoder.
 Discard partial output if an I/O or decoding error interrupts a run.
 
 | Format | Files and layout |
@@ -130,11 +136,12 @@ Discard partial output if an I/O or decoding error interrupts a run.
 | `rgb24`, `gray` | `track-K.rgb24` or `track-K.gray`, packed 8-bit samples. |
 | `png` | `track-K-I.png`, one PNG per selected track and display index. |
 | `stack` | `stack.rgba`, each pair is W by 2H, first lens above second, RGBA8 with opaque alpha. |
+| `metal` | Bind both Metal planes and report the clocks without writing pixels. Requires `--hwaccel videotoolbox` and `native`. |
 
 Here `K` is an absolute track index and `I` a display index. Size applies to
 each lens separately. Native stacks need equal dimensions. Scaled planar
-YUV needs even output dimensions. Native `yuv` and `crc32` use the CPU
-decoder directly. Converted outputs also require a stable `hvc1` or
+YUV needs even output dimensions. Native `yuv` and `crc32` use original
+decoded samples. Converted outputs also require a stable `hvc1` or
 `hev1` format accepted by the drop-in picture converter, with even
 dimensions, square pixels, no rotation, 8-bit or limited-range 10-bit
 samples and a supported colour matrix. The converter can reject custom
@@ -173,7 +180,7 @@ FFmpeg decode. It reads the source in place and removes temporary outputs.
 
 ### CPU benchmark
 
-Run from the repository root on Linux with the release binaries above.
+Run from the repository root on Linux or macOS with the release binaries above.
 Choose fresh directories on the same filesystem. The larger run writes
 4,246,732,800 raw bytes per dense trial. Only one trial's output is kept
 at a time. The generated input and `results.json` remain for inspection.
@@ -202,8 +209,8 @@ one pair of files per group. Their hashes are checked in order without
 concatenating files on disk. Each sparse result must also match bytes
 picked directly from the dense reference.
 
-Round zero warms each path. The next six rounds alternate dense order and
-cycle through all sparse orders. End-to-end wall time includes process
+Round zero warms each path. Timed rounds reverse the order on alternate
+runs and rotate the starting position. End-to-end wall time includes process
 launch, input setup, decoding, writes and exit. Seeks include all three
 processes. Peak RSS is the maximum for any one process from `wait4`. File
 sizes, allocated bytes, block I/O, CPU time, exact commands and SHA-256

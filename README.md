@@ -98,6 +98,7 @@ Agents that read `.agents/skills` can discover the skill in a checkout directly.
 - [**FFmpeg-compatible CLI**](dropin/) with stream copy, filters, audio conversion and video encoding.
 - [**ffprobe-compatible CLI**](docs/ffprobe.md) for streams, chapters, metadata and packets.
 - [**Media libraries**](libs/) for containers, codecs, subtitles and image processing.
+- [**Indexed HEVC extraction**](docs/hevc.md#indexed-extraction) for one or two tracks, with optional [VideoToolbox and Metal](docs/hevc-apple.md).
 - [**Apple silicon pipelines**](docs/mac-gpu.md) for slow motion, frame rate conversion and GPU filters.
 
 ## License
