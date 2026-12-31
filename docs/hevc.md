@@ -61,3 +61,24 @@ python3 libs/hevc/tools/indexed.py build/pairs
   visits the sample tables even for a sparse request. Its memory grows
   with the number of packets and displayed pictures, each limited to
   `mp4.MOST` per track. Mapped file pages can also contribute to RSS.
+
+## Colour metadata
+
+When converting a decoded frame, read the sequence parameter set for
+**that track**. `hevc.Sequence.read` accepts an unescaped SPS including
+the two-byte unit header. The returned sequence exposes the following
+HEVC Annex E fields without altering the decoded samples.
+
+| Field | Meaning when present | Default when absent |
+| --- | --- | --- |
+| `full_range` | Full or video range | `.None`, implying video range |
+| `primaries`, `transfer` | Colour primaries and transfer characteristics | 2, unspecified |
+| `matrix` | Matrix coefficients, e.g. 1 for BT.709 | `.None` |
+| `chroma_location` | Top and bottom field sample locations, in that order | `.None` |
+
+Check `signal_complete` before using these values. It is false if a
+malformed VUI prevented the decoder from reading the fields above.
+The decoder still accepts some old encoder output with incomplete
+display information. An absent VUI is valid and yields the defaults.
+The sequence describes the bitstream only. Check any MOV colour tags
+separately. Keep the matrix independent of the range and picture size.
