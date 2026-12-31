@@ -123,7 +123,12 @@ write a file or update CRC32 incrementally.
   in two IOSurface-backed planes. Devices and sandbox permissions vary.
   A damaged stream can also be concealed by the system decoder.
 - Both lanes submit work before waiting. Each copies compressed samples
-  for async ownership, normally six at a time. During a seek a lane with
+  for async ownership, normally six at a time. To reduce the number of
+  large surfaces held during dense extraction, replace the example call
+  with `hevc.apple.extract_batched(movie, map.view_of(), tracks, indices, 3)`
+  and keep the same callback. The last argument sets the usual number
+  of submissions per track between waits, from 1 through 6. A smaller
+  batch can mean more waits. During a seek a lane with
   no pending output can extend its batch until it has issued 24 packets,
   submitted a requested picture or reached 8 MiB of compressed data.
   Each lane has 24 output slots. The decoder checks each picture's media

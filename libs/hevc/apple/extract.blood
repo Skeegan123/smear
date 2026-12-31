@@ -73,11 +73,15 @@ fn ticket(s: hevc.Schedule, part: mp4.Part, indices: [u64], next: u64, pts: i64)
     .Some(lo)
 }
 
-priv fn Lane.fill(mut v: Lane, m: mp4.Movie, d: [u8], s: hevc.Schedule, indices: [u64], next: u64) needs { Native } fails { hevc.Bad } {
+// A seek can submit more references before a wait. Stop extending the
+// group at the first output or 8 MiB of compressed samples.
+fn batch_filled(batch: u64, issued: u64, pending: bool, compressed: u64) -> bool {
+    issued >= batch && (pending || issued >= 24 || compressed >= 8388608)
+}
+
+priv fn Lane.fill(mut v: Lane, m: mp4.Movie, d: [u8], s: hevc.Schedule, indices: [u64], next: u64, batch: u64) needs { Native } fails { hevc.Bad } {
     while v.window.sent != FULL && v.part < s.parts.len() {
-        // A long seek can submit more references before a wait. Stop
-        // extending the batch at the first output or 8 MiB of samples.
-        if v.issued >= BATCH && (v.window.sent != 0 || v.issued >= 24 || v.compressed >= 8388608) { break }
+        if batch_filled(batch, v.issued, v.window.sent != 0, v.compressed) { break }
         let part = s.parts[v.part]
         if v.packet >= part.last {
             if v.issued != 0 || v.window.sent != 0 { break }
@@ -155,6 +159,16 @@ priv fn close_frames(move frames: Vec<Frame>) needs { Native } {
 /// Frames are borrowed for one callback. Call retain to extend their lives.
 @inline
 pub fn extract(m: mp4.Movie, data: [u8], tracks: [u64], indices: [u64], see: ([hevc.Clock], [Frame]) -> () fails E) needs { Native } fails { hevc.Bad, E } {
+    extract_batched(m, data, tracks, indices, BATCH, see)?
+}
+
+/// As extract, with a batch of 1 to 6 compressed samples per track.
+/// Smaller groups prefetch fewer output surfaces during dense reads.
+/// Reference-only seeks may extend the group. Reordering, the decoder
+/// and frames retained by the caller can keep additional surfaces live.
+@inline
+pub fn extract_batched(m: mp4.Movie, data: [u8], tracks: [u64], indices: [u64], batch: u64, see: ([hevc.Clock], [Frame]) -> () fails E) needs { Native } fails { hevc.Bad, E } {
+    if batch == 0 || batch > BATCH { fail hevc.Bad { why: "VideoToolbox batch must be 1 to $BATCH" } }
     let plans = hevc.schedules(m, data, tracks, indices)?
     let lanes: Vec<Lane> = []
     defer close(move lanes)
@@ -173,7 +187,7 @@ pub fn extract(m: mp4.Movie, data: [u8], tracks: [u64], indices: [u64], see: ([h
         // Prime both sessions before waiting for either. If a long seek
         // needs more batches, continue only the lane that is still behind.
         loop {
-            for k in 0..lanes.len() { lanes[k].fill(m, data, plans[k], indices, i)? }
+            for k in 0..lanes.len() { lanes[k].fill(m, data, plans[k], indices, i, batch)? }
             let ready = true
             for k in 0..lanes.len() {
                 if !lanes[k].wait(i, clocks[k])? { ready = false }

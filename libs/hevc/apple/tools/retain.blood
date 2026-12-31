@@ -31,7 +31,7 @@ fn keep_first(path: str, mut saved: Vec<hevc.apple.Frame>) needs { std.sys.Fs, h
     let map = std.sys.Fs.mmap_ro_fd(fd)?
     defer std.ReadMap.close(move map) ?? ()
     let tracks = [hevc.video_track(movie, 0)?, hevc.video_track(movie, 1)?]
-    hevc.apple.extract(movie, map.view_of(), tracks, [0, 1, 7, 22]) { clocks, images =>
+    hevc.apple.extract_batched(movie, map.view_of(), tracks, [0, 1, 7, 22], 3) { clocks, images =>
         if clocks[0].index == 0 {
             for f in images { saved.push_linear(f.retain()) }
         }

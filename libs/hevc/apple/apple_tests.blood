@@ -113,3 +113,25 @@ test "prefetch across a deep reorder keeps the pictures in distinct slots" {
     for i in 0..24u64 { let _ = w.reserve(i)? }
     assert (try w.reserve(24)).is_err()
 }
+
+test "a small prefetch group still permits long reference-only seeks" {
+    for n in [1u64, 3, 6] {
+        assert !batch_filled(n, n - 1, true, 0)
+        assert batch_filled(n, n, true, 0)
+        assert !batch_filled(n, n, false, 0)
+        assert batch_filled(n, n, false, 8388608)
+        assert !batch_filled(n, 23, false, 8388607)
+        assert batch_filled(n, 24, false, 0)
+    }
+}
+
+test "a batch outside 1 to 6 fails before opening the decoder" {
+    provide { Native } {
+        let m = mp4.Movie { size: 0, brand: 0, head: std.bytes.Bytes.new(), tracks: [] }
+        for n in [0u64, 7, std.u64.MAX] {
+            let result = try extract_batched(m, [], [0], [], n) { _, _ => assert false }
+            let .Err(hevc.Bad { why }) = result else { assert false; return }
+            assert why == "VideoToolbox batch must be 1 to 6"
+        }
+    }
+}
