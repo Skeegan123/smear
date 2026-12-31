@@ -26,6 +26,10 @@ priv fn fresh(path: str) -> std.os.Fd needs { std.sys.Fs } fails { std.sys.IoErr
     std.sys.Fs.open_mode_os(std.path.OsPath.from_str(path), .CreateNew, 0o600)?
 }
 
+priv fn close_files(mut files: Vec<std.os.Fd>) needs { std.sys.Fs } fails { std.sys.IoError } {
+    while (try files.pop_linear()).ok() is .Some(f) { std.sys.Fs.close(move f)? }
+}
+
 /// Keep one small buffer instead of a second full-sized copy of a raw picture.
 priv fn yuv(f: hevc.Frame, fd: std.os.Fd, checksum: bool, mut buf: std.bytes.Bytes) needs { std.sys.Fs } fails { std.sys.IoError } {
     let n = f.pieces()
@@ -92,11 +96,21 @@ priv fn run(args: Vec<str>) needs { std.sys.Fs, std.sys.Stdio, std.tasks.Tasks }
     let out = std.bytes.Bytes.new()
     let other = std.sync.Mutex.new(std.bytes.Bytes.new())
     defer { let _ = std.sync.Mutex.into_inner(move other) }
-    std.sys.Stdio.write_out(b"index,track,pts,timescale,width,height,depth\n")?
+    let told = false
     hevc.extract(m, map.view_of(), tracks, indices, threads) { clocks, pictures =>
-        if form != "png" && files.len() == 0 {
+        if files.len() == 0 {
             if stack { files.push_linear(fresh("$folder/stack.rgba")?) }
-            else { for c in clocks { files.push_linear(fresh("$folder/track-${c.track}.$form")?) } }
+            else {
+                // Check both names before creating either file. CreateNew
+                // still guards against a file appearing after this check.
+                let names: Vec<str> = []
+                for c in clocks {
+                    let name = if form == "png" { "$folder/track-${c.track}-${c.index}.png" } else { "$folder/track-${c.track}.$form" }
+                    if clocks.len() > 1 && std.sys.Fs.exists(name)? { fail dropin.hand("$name already exists") }
+                    names.push(move name)
+                }
+                for name in names { files.push_linear(fresh(name)?) }
+            }
         }
         // Write the two planar streams independently. Join before returning
         // the borrowed pictures, with just one small buffer per output.
@@ -114,25 +128,29 @@ priv fn run(args: Vec<str>) needs { std.sys.Fs, std.sys.Stdio, std.tasks.Tasks }
             } else {
                 for k in 0..clocks.len() { yuv(pictures[k], files[k], crc, mut buf)? }
             }
-        }
-        for k in 0..clocks.len() {
-            let c = clocks[k]
-            let f: view hevc.Frame = pictures[k]
-            if !raw {
+        } else {
+            for k in 0..clocks.len() {
+                let f: view hevc.Frame = pictures[k]
                 let s = sheets[k]
                 if f.width != s.w || f.height != s.h || f.depth != s.depth || f.chroma_depth != s.depth { fail dropin.hand("the picture format changed") }
                 buf.clear()
                 if presses[k].luma_only() { for j in 0..f.pieces() / 3 { f.write_piece(j, mut buf) } } else { f.write(mut buf) }
                 presses[k].make(buf.view_of(), mut out)?
-                if form == "png" {
-                    let image = fresh("$folder/track-${c.track}-${c.index}.png")?
-                    defer std.sys.Fs.close(move image)?
-                    std.sys.Fs.write_all(image, out)?
-                } else { std.sys.Fs.write_all(files[if stack { 0u64 } else { k }], out)? }
+                std.sys.Fs.write_all(files[if stack { 0u64 } else { k }], out)?
             }
+            if form == "png" { close_files(mut files)? }
+        }
+        // Only announce the index after writing every selected track.
+        if !told {
+            std.sys.Stdio.write_out(b"index,track,pts,timescale,width,height,depth\n")?
+            told = true
+        }
+        for k in 0..clocks.len() {
+            let c = clocks[k]
+            let f: view hevc.Frame = pictures[k]
             let row = "${c.index},${c.track},${c.pts},${c.timescale},${f.width},${f.height},${f.depth}\n"
             std.sys.Stdio.write_out(std.bytes.of_str(row))?
         }
     }?
-    while (try files.pop_linear()).ok() is .Some(f) { std.sys.Fs.close(move f)? }
+    close_files(mut files)?
 }

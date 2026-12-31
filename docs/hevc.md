@@ -117,9 +117,11 @@ build/smear-extract dual.mp4 1 7 png 384x384 2 build/one
 
 The arguments are `INPUT N|pair all|I,J,... FORMAT native|WxH THREADS DIRECTORY`.
 `N` is a video ordinal. `pair` selects ordinals 0 and 1. Create an empty
-directory first. Existing output files are refused. The example never
-falls back. Its CSV on stdout reports `index,track,pts,timescale,width,height,depth`
-for the **source** frames.
+directory first. The example checks both output names before creating
+a pair and refuses existing files. Its CSV on stdout reports
+`index,track,pts,timescale,width,height,depth` for the **source** frames
+after writing all selected tracks for that index. It never falls back.
+Discard partial output if an I/O or decoding error interrupts a run.
 
 | Format | Files and layout |
 | --- | --- |

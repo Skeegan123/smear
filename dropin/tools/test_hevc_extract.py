@@ -47,6 +47,7 @@ def example(src, folder, selection="all", form="yuv", size="native", which="pair
     p = run(EXTRACT, src, which, indices, form, size, workers, folder, env=NATIVE, error=error)
     if error:
         assert p.returncode == 1 and p.stderr.startswith(b"smear-extract:"), p.stderr
+        assert not p.stdout, "unexpected clocks before the first completed selection"
         print(src, which, indices, "rejected:", p.stderr.decode().strip())
         return p.stderr
     return [tuple(map(int, r)) for r in list(csv.reader(p.stdout.decode().splitlines()))[1:]]
@@ -333,7 +334,16 @@ def boundaries(src, refs):
     existing = Path("bad/track-2.yuv")
     existing.write_bytes(b"keep")
     example(src, "bad", [0, 1], error=True)
-    assert existing.read_bytes() == b"keep"
+    assert existing.read_bytes() == b"keep" and not Path("bad/track-0.yuv").exists()
+    # The second pair hits an existing PNG. Only the first pair should
+    # have files and clocks from this extraction.
+    existing = Path("bad/track-2-1.png")
+    existing.write_bytes(b"keep")
+    p = run(EXTRACT, src, "pair", "0,1", "png", "native", 3, "bad", env=NATIVE, error=True)
+    assert p.returncode == 1 and existing.read_bytes() == b"keep" and not Path("bad/track-0-1.png").exists()
+    assert [tuple(map(int, r)) for r in list(csv.reader(p.stdout.decode().splitlines()))[1:]] == [
+        refs[k][0][0] for k in refs]
+    assert all(Path(f"bad/track-{k}-0.png").is_file() for k in refs)
 
 
 def different_lenses(src):
