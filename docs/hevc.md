@@ -61,9 +61,11 @@ fn read_pair(fd: std.os.Fd, outputs: [std.os.Fd], wanted: [u64]) needs { std.sys
   `pts` and `timescale`. The time base is `1/timescale` seconds. Keep these
   integers. `a.same_time(b)` compares different time bases exactly.
 - Display indices must increase strictly. Edits are visited in order. A
-  leading empty edit preserves the delay. A cut between two pictures starts
-  with the next whole picture at the edit boundary, matching the FFmpeg
-  comparisons below. Non-unit edit rates are rejected.
+  leading empty edit preserves the delay. If an edit cuts through a picture,
+  the next whole picture starts at the edit boundary. If no preceding
+  picture covers the interval, the gap is real. The API preserves even a
+  one-tick offset in that case, including when FFmpeg rebases the first
+  sample to zero. Non-unit edit rates are rejected.
 - Before decoding a pair, the complete timelines must match in count and
   time, including unrequested indices. Duplicate or backwards times, an
   incomplete track, a partial composition offset table, an out-of-range
@@ -75,14 +77,20 @@ fn read_pair(fd: std.os.Fd, outputs: [std.os.Fd], wanted: [u64]) needs { std.sys
   overlap or join in decode order and stop after the furthest needed packet.
   The decoder verifies each random access picture. With no sync table in
   an ordinary MP4, decoding starts at the beginning.
-- Both decoders share one read-only file mapping. Only presentation and
-  packet metadata grow with the length of the input, subject to the MP4
-  limits. Each decoder keeps reference pictures and a bounded queue. The
+- Both decoders share the movie headers and one read-only file mapping.
+  Preparing a sparse request still walks the sample tables to validate
+  both clocks. Only packet and presentation metadata grow with the length
+  of the movie, subject to the MP4 limits. Memory for decoded pictures
+  depends on frame size, reference pictures and the decoder queue. The
   thread count (1 to 64) is **per track**. One runs inline. With more, both
-  crews can work concurrently. The callback borrows the frames until it
-  returns. `Frame.write` appends to a buffer. `pieces` and `write_piece`
-  allow smaller writes. The [complete caller](../dropin/extract/main.blood)
-  shows both and reuses the drop-in scaler and PNG encoder.
+  crews can work concurrently throughout a seek. Each decoder aims to
+  keep `2 * threads + 1` jobs in flight, plus its reorder buffer. Start
+  with 1 to 3 threads per lens for large pictures.
+- The callback borrows the frames until it returns. `Frame.write` appends
+  to a buffer. `pieces` and `write_piece` allow smaller writes. The
+  [complete caller](../dropin/extract/main.blood) writes native YUV for
+  both tracks concurrently when using more than one thread per track.
+  It converts one picture at a time with the drop-in scaler and encoder.
 
 For sequential decoding, `Units.of_track(move movie, track, keys_only)`
 selects an absolute track using the container's own edit plan. The older
@@ -118,11 +126,15 @@ for the **source** frames.
 | `stack` | `stack.rgba`, each pair is W by 2H, first lens above second, RGBA8 with opaque alpha. |
 
 Here `K` is an absolute track index and `I` a display index. Size applies to
-each lens separately. Native stacks need equal dimensions. Converted
-outputs require a stable, even-sized format supported by the drop-in
-picture converter. Full-range 10-bit conversion is unsupported. The CPU
-decoder limits above apply separately to each independent HEVC stream.
-This does not decode multiview HEVC layers or apply camera calibration.
+each lens separately. Native stacks need equal dimensions. Scaled planar
+YUV needs even output dimensions. Native `yuv` and `crc32` use the CPU
+decoder directly. Converted outputs also require a stable `hvc1` or
+`hev1` format accepted by the drop-in picture converter, with even
+dimensions, square pixels, no rotation, 8-bit or limited-range 10-bit
+samples and a supported colour matrix. The converter can reject custom
+scaling lists, extra sample-entry boxes or SEI in the HEVC configuration.
+There is no Dolby Vision processing, multiview layer decoding, calibration
+or inferred left/right order.
 
 ### Verification
 
@@ -170,14 +182,19 @@ second stream with interleaved AAC. It encodes x265 ultrafast, 8-bit 4:2:0,
 open GOP, four B pictures and a 24-frame key interval. Setup is timed
 separately. Both programs decode on the CPU with three decoder threads per
 track and write both native YUV streams to files. The example also writes
-its CSV. FFmpeg uses one filter thread and one rawvideo output thread per
-output. No intermediate remux is needed.
+its CSV. Its coordinator and a second writer handle a pair. FFmpeg uses
+one filter thread and one rawvideo thread per output, plus demux and
+output workers. Total process thread counts can differ. Neither path
+needs an intermediate remux.
 
 Dense requests every frame. Sparse requests offsets 1 and 5 in the first,
-middle and last whole seconds. FFmpeg runs both as one sequential `select`
-and as three serial input seeks with relative selections. The latter writes
-one pair of files per group. Their hashes are checked in order. Each sparse
-result must also match bytes picked directly from the dense reference.
+middle and last whole seconds. Deep uses offsets 17 and 23 in the same
+groups, including pictures just before the next open GOP. FFmpeg runs
+each selection as one sequential `select` and as three serial input seeks
+with relative selections and an input duration limit. The latter writes
+one pair of files per group. Their hashes are checked in order without
+concatenating files on disk. Each sparse result must also match bytes
+picked directly from the dense reference.
 
 Round zero warms each path. The next six rounds alternate dense order and
 cycle through all sparse orders. End-to-end wall time includes process

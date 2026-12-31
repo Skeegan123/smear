@@ -44,6 +44,11 @@ def commands(engine, source, threads, selected, output):
                "-hwaccel", "none", "-threads:v", threads]
         if second:
             cmd.extend(["-ss", second])
+        if engine == "ff-seek":
+            # Stop reading after this selection, even if the other output
+            # is still draining. Check open-GOP leading pictures against
+            # the full sequential decode below.
+            cmd.extend(["-t", f"{(max(frames) + 1) / 24:.6f}"])
         cmd.extend(["-i", source])
         for ordinal, track in enumerate((0, 2)):
             cmd.extend(["-map", f"0:v:{ordinal}"])
@@ -56,9 +61,18 @@ def commands(engine, source, threads, selected, output):
     return jobs
 
 
+def busy_time():
+    # Linux CPU seconds across the host. This includes the timed child.
+    # Exclude idle and iowait. Guest time is already counted in user time.
+    with open("/proc/stat") as f:
+        ticks = list(map(int, f.readline().split()[1:9]))
+    return (sum(ticks[:3]) + sum(ticks[5:])) / os.sysconf("SC_CLK_TCK")
+
+
 def measure(jobs, native, log):
     usage = []
     with log.open("wb") as out:
+        before = busy_time()
         start = time.perf_counter()
         for cmd in jobs:
             with subprocess.Popen(cmd, env=NATIVE if native else None, stdout=out) as child:
@@ -68,7 +82,8 @@ def measure(jobs, native, log):
                     raise subprocess.CalledProcessError(child.returncode, cmd)
                 usage.append(stats)
         wall = time.perf_counter() - start
-    return dict(seconds=wall, peak_kib=max(u.ru_maxrss for u in usage),
+        busy = busy_time() - before
+    return dict(seconds=wall, host_busy_seconds=busy, peak_kib=max(u.ru_maxrss for u in usage),
                 cpu_seconds=sum(u.ru_utime + u.ru_stime for u in usage),
                 read_blocks=sum(u.ru_inblock for u in usage), written_blocks=sum(u.ru_oublock for u in usage))
 
@@ -86,7 +101,7 @@ def trial(options, engine, source, indices, reference, sample):
                 rows = list(csv.reader(f))
             assert [tuple(map(int, r)) for r in rows[1:]] == [
                 (i, k, i * 1000, 24000, w, h, 8) for i in expected for k in (0, 2)]
-        digest, picked = [], []
+        digest, picked = [], {mode: [] for mode in sample}
         for k in (0, 2):
             files = sorted(out.glob(f"track-{k}*.yuv"))
             assert len(files) == len(jobs)
@@ -95,12 +110,13 @@ def trial(options, engine, source, indices, reference, sample):
             if sample:
                 # Derive sparse reference bytes from the full decode too.
                 stride = w * h * 3 // 2
-                subset = hashlib.sha256()
                 with files[0].open("rb") as f:
-                    for i in sample:
-                        f.seek(i * stride)
-                        subset.update(f.read(stride))
-                picked.append(subset.hexdigest())
+                    for mode, frames in sample.items():
+                        subset = hashlib.sha256()
+                        for i in frames:
+                            f.seek(i * stride)
+                            subset.update(f.read(stride))
+                        picked[mode].append(subset.hexdigest())
         assert digest[0] != digest[1]
         if reference:
             assert digest == reference, (engine, indices, digest, reference)
@@ -124,17 +140,20 @@ def main():
     start = time.perf_counter()
     generate(source, args.size, args.seconds, args.preset)
     setup = time.perf_counter() - start
-    sparse = [sec * 24 + i for sec in (0, args.seconds // 2, args.seconds - 1) for i in (1, 5)]
+    groups = (0, args.seconds // 2, args.seconds - 1)
+    samples = {name: [sec * 24 + i for sec in groups for i in offsets]
+               for name, offsets in (("sparse", (1, 5)), ("deep", (17, 23)))}
     report = dict(options=vars(args), setup_seconds=setup, input_bytes=source.stat().st_size,
-                  source_sha256=hashes([source]), binary_sha256=hashes([EXTRACT]), sparse=sparse,
+                  input_allocated_bytes=source.stat().st_blocks * 512,
+                  source_sha256=hashes([source]), binary_sha256=hashes([EXTRACT]), **samples,
                   platform=platform.platform(), ffmpeg=run(FFMPEG, "-version").stdout.decode().splitlines()[0],
                   cpu=next(line.split(":")[1].strip() for line in Path("/proc/cpuinfo").read_text().splitlines()
                            if line.startswith("model name")), affinity=sorted(os.sched_getaffinity(0)), trials=[])
-    print(f"Setup {setup:.3f}s, {source.stat().st_size} input bytes, sparse indices {sparse}")
-    picked = None
-    for mode, indices in (("dense", []), ("sparse", sparse)):
+    print(f"Setup {setup:.3f}s, {source.stat().st_size} input bytes, selections {samples}")
+    picked = {}
+    for mode, indices in (("dense", []), *samples.items()):
         engines = ["ff-select", "smear", "ff-seek"] if indices else ["ff-decode", "smear"]
-        reference = picked
+        reference = picked.get(mode)
         # Warm each engine. Reverse every other round and rotate through
         # all three starting positions in the sparse case.
         for cycle in range(args.trials + 1):
@@ -143,7 +162,7 @@ def main():
             if cycle % 2:
                 order.reverse()
             for engine in order:
-                row = trial(args, engine, source, indices, reference, sparse if not reference else [])
+                row = trial(args, engine, source, indices, reference, samples if not reference else {})
                 if row["picked"]:
                     picked = row["picked"]
                 reference = row["sha256"]
