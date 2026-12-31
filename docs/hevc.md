@@ -78,14 +78,18 @@ fn read_pair(fd: std.os.Fd, outputs: [std.os.Fd], wanted: [u64]) needs { std.sys
   The decoder verifies each random access picture. With no sync table in
   an ordinary MP4, decoding starts at the beginning.
 - Both decoders share the movie headers and one read-only file mapping.
+  The mapping covers the whole compressed input. File-backed pages can
+  raise reported RSS during a long decode until the OS reclaims them.
   Preparing a sparse request still walks the sample tables to validate
-  both clocks. Only packet and presentation metadata grow with the length
-  of the movie, subject to the MP4 limits. Memory for decoded pictures
-  depends on frame size, reference pictures and the decoder queue. The
-  thread count (1 to 64) is **per track**. One runs inline. With more, both
-  crews can work concurrently throughout a seek. Each decoder aims to
-  keep `2 * threads + 1` jobs in flight, plus its reorder buffer. Start
-  with 1 to 3 threads per lens for large pictures.
+  both clocks. Index metadata grows with the length of the movie. Each
+  track is limited to `mp4.MOST` packets and the same number of displayed
+  pictures after edits (currently 1,500,000 each).
+- Memory for decoded pictures depends on frame size, reference pictures
+  and the decoder queue. The thread count (1 to 64) is **per track**.
+  One runs inline. With more, both crews can work concurrently throughout
+  a seek. Each decoder aims to keep `2 * threads + 1` jobs in flight,
+  plus its reorder buffer. Start with 1 to 3 threads per lens for large
+  pictures.
 - The callback borrows the frames until it returns. `Frame.write` appends
   to a buffer. `pieces` and `write_piece` allow smaller writes. The
   [complete caller](../dropin/extract/main.blood) writes native YUV for
