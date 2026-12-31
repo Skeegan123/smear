@@ -1,0 +1,58 @@
+namespace hevc.apple
+
+// Synthetic x265 hvcC from dropin/tools/test_hevc_extract.py generate(),
+// retaining only the VPS, SPS and PPS. No camera bytes are needed.
+priv const TV: str = "0101600000009000000000003cf000fcfdf8f800000f03a00001001840010c01ffff01600000030090000003000003003c959809a10001002a42010101600000030090000003000003003ca00a080c165959a4932bc05a020000030002000003003010a2000100074401c172b46240"
+// Same source with -color_range pc -colorspace bt709.
+priv const PC: str = "0101600000009000000000003cf000fcfdf8f800000f03a00001001840010c01ffff01600000030090000003000003003c959009a10001002d42010101600000030090000003000003003ca00a080c16595924932bc05b810100820000030002000003003010a2000100074401c172b46240"
+
+test "request the SPS range and refuse a contradictory container flag" {
+    let a = config(std.text.from_hex(TV)?, .None, 24000)?
+    let d = std.text.from_hex(PC)?
+    let b = config(d, .None, 30000)?
+    assert a.format.full == 0 && b.format.full == 1 && b.format.scale == 30000
+    assert a.format.width == 320 && a.format.height == 192 && a.format.depth == 8
+    assert (try config(d, .Some(false), 30000)).is_err()
+    assert (try config(d, .Some(true), 30000)).is_ok()
+}
+
+test "every prefix of a truncated hvcC is refused" {
+    let d = std.text.from_hex(TV)?
+    for i in 0..d.len() { assert (try config(d[..i], .None, 1)).is_err() }
+    d[21] = 2
+    assert (try config(d, .None, 1)).is_err()
+}
+
+test "validate hidden packets and random access before hardware submission" {
+    let c = config(std.text.from_hex(TV)?, .None, 24000)?
+    // Only the NAL headers and the first slice bit are used here.
+    assert c.picture([0,0,0,3,42,1,128], true)? == 21
+    assert c.picture([0,0,0,3,2,1,128], false)? == 1
+    assert (try c.picture([0,0,0,3,2,1,128], true)).is_err()
+    assert (try c.picture([0,0,0,4,42,1,128], true)).is_err()
+    assert (try c.picture([0,0,0,3,42,1,0], true)).is_err()
+    assert (try c.picture([0,0,0,3,42,9,128], true)).is_err()
+    assert (try c.picture([0,0,0,3,42,1,128,0,0,0,3,2,1,128], false)).is_err()
+    assert (try c.picture([0,0,0,3,66,1,128,0,0,0,3,42,1,128], true)).is_err()
+    assert c.picture([0,0,0,3,42,1,128,0,0,0,3,42,1,0], true)? == 21
+}
+
+test "reordered packets go to the requested display positions within this edit" {
+    let p = mp4.Part { first: 0, last: 5, from: 20, to: 51, shift: -10 }
+    let s = hevc.Schedule { track: 2, scale: 24000, times: [0, 10, 20, 30, 40] }
+    let wanted: Vec<u64> = [0, 1, 3, 4]
+    assert ticket(s, p, wanted, 1, 10)? == .None
+    assert ticket(s, p, wanted, 1, 50)? == .Some(3)
+    assert ticket(s, p, wanted, 1, 20)? == .Some(1)
+    assert ticket(s, p, wanted, 1, 30)? == .None
+    assert ticket(s, p, wanted, 2, 40)? == .Some(2)
+    assert ticket(s, p, [], 2, 40)? == .Some(3)
+    assert ticket(s, p, [], 2, 60)? == .None
+}
+
+test "sparse indices can span a long gap without an unbounded surface queue" {
+    let p = mp4.Part { first: 0, last: 90, from: 0, to: 90, shift: 0 }
+    let s = hevc.Schedule { track: 0, scale: 1, times: [i.to_i64() for i in 0..90u64] }
+    assert ticket(s, p, [0, 89], 0, 89)? == .Some(1)
+    assert (try ticket(s, p, [], 0, 89)).is_err()
+}

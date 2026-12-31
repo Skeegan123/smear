@@ -1,0 +1,154 @@
+/// Bounded, asynchronous HEVC extraction on Apple silicon. The native
+/// callbacks only retain pixel buffers. Blood owns ordering and pairing.
+namespace hevc.apple
+
+/// Six submissions between waits, plus room for HEVC picture reordering.
+/// The same slot cannot be used again until take has removed its surface.
+priv const BATCH: u64 = 6
+priv const SLOTS: u64 = 24
+
+priv struct Lane {
+    config: Config
+    decoder: Session
+    walk: mp4.Samples
+    packet: u64 = 0
+    part: u64 = 0
+    leading: bool = false
+    /// Bit i means the picture i places after the current request was
+    /// submitted. "ready" only includes submissions covered by a wait.
+    sent: u64 = 0
+    ready: u64 = 0
+    issued: u64 = 0
+}
+
+priv fn index_of(indices: [u64], i: u64) -> u64 {
+    if indices.is_empty() { i } else { indices[i] }
+}
+
+/// A random access run can include hidden references or pictures belonging
+/// to a different edit. Match only requested times inside this run.
+fn ticket(s: hevc.Schedule, part: mp4.Part, indices: [u64], next: u64, pts: i64) -> Option<u64> fails { hevc.Bad } {
+    if pts < part.from || pts >= part.to { return .None }
+    let target = pts + part.shift
+    let count = if indices.is_empty() { s.times.len() } else { indices.len() }
+    let lo = next
+    let hi = count
+    while lo < hi {
+        let mid = (lo + hi) / 2
+        if s.times[index_of(indices, mid)] < target { lo = mid + 1 } else { hi = mid }
+    }
+    if lo == count || s.times[index_of(indices, lo)] != target { return .None }
+    if lo - next >= SLOTS { fail hevc.Bad { why: "HEVC reorder window exceeded in track ${s.track}" } }
+    .Some(lo)
+}
+
+priv fn Lane.fill(mut v: Lane, m: mp4.Movie, d: [u8], s: hevc.Schedule, indices: [u64], next: u64) needs { Native } fails { hevc.Bad } {
+    while v.issued < BATCH && v.part < s.parts.len() {
+        let part = s.parts[v.part]
+        if v.packet >= part.last {
+            if v.issued != 0 || v.sent != 0 { break }
+            v.part += 1
+            if v.part == s.parts.len() { break }
+            // All submissions have drained and all requested images have
+            // been taken. Drop references before opening the next run.
+            if std.os.target() is .MacOs {
+                if Native.restart(v.decoder) == 0 { fail why() }
+            }
+            if s.parts[v.part].first < v.packet {
+                v.walk = mp4.Samples.new(s.track)
+                v.packet = 0
+            }
+            continue
+        }
+        let i = v.packet
+        let item = v.walk.next(m) catch { mp4.Bad { why } => fail hevc.Bad { why } }
+        let .Some(p) = item else { fail hevc.Bad { why: "track ${s.track} ends before packet $i" } }
+        v.packet += 1
+        if i < part.first { continue }
+        if p.entry != 1 || p.pos > d.len() || p.size > d.len() - p.pos {
+            fail hevc.Bad { why: "invalid HEVC packet $i in track ${s.track}" }
+        }
+        let bytes = d[p.pos..p.pos + p.size]
+        let kind = v.config.picture(bytes, i == part.first)?
+        let selected = ticket(s, part, indices, next, p.pts)?
+        // A leading RASL after a random access start lacks its references.
+        // A requested RASL must have been scheduled from the preceding GOP.
+        if i == part.first { v.leading = true }
+        else if kind == 8 || kind == 9 {
+            if v.leading {
+                if selected is .Some(_) { fail hevc.Bad { why: "missing references for a leading HEVC picture" } }
+                continue
+            }
+        } else if kind != 6 && kind != 7 { v.leading = false }
+        let slot: i32 = -1
+        if selected is .Some(j) {
+            let bit = 1u64 << (j - next)
+            if v.sent & bit != 0 { fail hevc.Bad { why: "duplicate HEVC time in track ${s.track}" } }
+            v.sent |= bit
+            slot = (j % SLOTS).to_i32()
+        }
+        if std.os.target() is .MacOs {
+            if Native.submit(v.decoder, bytes, p.pts, p.dts, p.duration, if kind >= 16 { 1 } else { 0 }, slot) == 0 { fail why() }
+        }
+        v.issued += 1
+    }
+}
+
+priv fn Lane.wait(mut v: Lane, clock: hevc.Clock) needs { Native } fails { hevc.Bad } {
+    if v.ready & 1 != 0 { return }
+    if v.issued == 0 { fail hevc.Bad { why: "missing picture ${clock.index} in track ${clock.track}" } }
+    if std.os.target() is .MacOs {
+        if Native.wait(v.decoder) == 0 { fail why() }
+    }
+    v.ready = v.sent
+    v.issued = 0
+}
+
+priv fn close(move lanes: Vec<Lane>) needs { Native } {
+    if std.os.target() is .MacOs { for v in lanes { Native.close(v.decoder) } }
+}
+
+priv fn close_frames(move frames: Vec<Frame>) needs { Native } {
+    for f in move frames { f.close() }
+}
+
+/// Same absolute track numbers, display indices and exact clocks as
+/// hevc.extract. The decoder must be hardware accelerated on every track.
+/// Frames are borrowed for one callback. Call retain to extend their lives.
+@inline
+pub fn extract(m: mp4.Movie, data: [u8], tracks: [u64], indices: [u64], see: ([hevc.Clock], [Frame]) -> () fails E) needs { Native } fails { hevc.Bad, E } {
+    let plans = hevc.schedules(m, data, tracks, indices)?
+    let lanes: Vec<Lane> = []
+    defer close(move lanes)
+    for k in tracks {
+        let c = settings(m, k) catch { mp4.Bad { why } => fail hevc.Bad { why }, _ => ? }
+        let decoder = start(c)?
+        lanes.push(Lane { config: move c, decoder, walk: mp4.Samples.new(k) })
+    }
+    let count = if indices.is_empty() { plans[0].times.len() } else { indices.len() }
+    let clocks: Vec<hevc.Clock> = []
+    let frames = Vec.new_linear<Frame>()
+    defer close_frames(move frames)
+    for i in 0..count {
+        clocks.clear()
+        for p in plans { clocks.push(p.clock(index_of(indices, i))) }
+        // Prime both sessions before waiting for either. If a long seek
+        // needs more batches, continue only the lane that is still behind.
+        loop {
+            for k in 0..lanes.len() { lanes[k].fill(m, data, plans[k], indices, i)? }
+            let ready = true
+            for k in 0..lanes.len() {
+                lanes[k].wait(clocks[k])?
+                if lanes[k].ready & 1 == 0 { ready = false }
+            }
+            if ready { break }
+        }
+        for v in mut lanes {
+            frames.push_linear(surface(v.decoder, i % SLOTS, v.config.format)?)
+            v.sent >>= 1
+            v.ready >>= 1
+        }
+        see(clocks, frames.view_linear())?
+        while (try frames.pop_linear()).ok() is .Some(f) { f.close() }
+    }
+}

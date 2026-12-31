@@ -1,0 +1,12 @@
+/// A native-only caller. Keep the Apple frameworks out of the drop-in CLI.
+Package {
+    name: "dropin.extract"
+    entry: "dropin.extract.main"
+    deps: [
+        Dep { name: "dropin", caps: [.Fs, .Net, .Stdio, .Env, .Clock, .Random, .Scheduler, .Process] }
+        Dep { name: "hevc", caps: [.Fs, .Stdio, .Env, .Scheduler] }
+        Dep { name: "hevc.apple", caps: [.Fs, .Stdio, .Env, .Scheduler], allow_ffi: true }
+        Dep { name: "mp4", caps: [.Fs, .Stdio, .Env] }
+    ]
+    caps: [.Fs, .Net, .Stdio, .Env, .Clock, .Random, .Scheduler, .Process]
+}

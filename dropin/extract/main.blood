@@ -1,11 +1,35 @@
-/// A small caller of hevc.extract. Only the drop-in binary routes commands
-/// to FFmpeg. This example always decodes in Blood or exits with an error.
+/// Native CPU or verified VideoToolbox extraction. Never launches FFmpeg.
 namespace dropin.extract
 
-priv const USAGE: str = "smear-extract INPUT N|pair all|I,J,... yuv|crc32|rgb24|gray|png|stack native|WxH THREADS DIRECTORY"
+priv const USAGE: str = "smear-extract [--hwaccel none|auto|videotoolbox] INPUT N|pair all|I,J,... yuv|crc32|rgb24|gray|png|stack|metal native|WxH THREADS DIRECTORY"
+
+@derive(Copy, Eq)
+priv enum Decoder { Cpu, Auto, VideoToolbox }
+
+priv fn decoder(args: [str]) -> Decoder fails { dropin.Hand } {
+    if args.len() == 7 && args[0] != "--hwaccel" { return .Cpu }
+    if args.len() != 9 || args[0] != "--hwaccel" { fail dropin.hand(USAGE) }
+    match args[1] {
+        "none" => .Cpu
+        "auto" => .Auto
+        "videotoolbox" => .VideoToolbox
+        _ => fail dropin.hand(USAGE)
+    }
+}
+
+test "hardware decoding is opt-in and only accepts an explicit leading choice" {
+    let input = "in.mov pair 0,7 yuv native 3 out"
+    assert decoder(input.split(" "))? == .Cpu
+    assert decoder("--hwaccel none $input".split(" "))? == .Cpu
+    assert decoder("--hwaccel auto $input".split(" "))? == .Auto
+    assert decoder("--hwaccel videotoolbox $input".split(" "))? == .VideoToolbox
+    for args in ["", "--hwaccel $input", "--hwaccel other $input", "-hwaccel auto $input", "$input --hwaccel auto"] {
+        assert (try decoder(args.split(" "))).is_err()
+    }
+}
 
 pub fn main() -> u8 {
-    provide { std.sys.Host, std.tasks.PoolTasks } {
+    provide { std.sys.Host, std.tasks.PoolTasks, hevc.apple.Native } {
         try {
             run(std.os.args())?
             0
@@ -45,8 +69,60 @@ priv fn yuv(f: hevc.Frame, fd: std.os.Fd, checksum: bool, mut buf: std.bytes.Byt
     if checksum { std.sys.Fs.write_all(fd, std.bytes.of_str("$crc\n"))? }
 }
 
-priv fn run(args: Vec<str>) needs { std.sys.Fs, std.sys.Stdio, std.tasks.Tasks } fails { std.sys.IoError, hevc.Bad, mp4.Bad, dropin.Hand } {
-    if args.len() != 7 { fail dropin.hand(USAGE) }
+priv fn download(f: hevc.apple.Frame, mut buf: std.bytes.Bytes, luma: bool) needs { hevc.apple.Native } fails { hevc.Bad } {
+    let bytes = std.mem.take(mut buf).into_vec()
+    f.planar(mut bytes, luma)?
+    buf = std.bytes.Bytes.from_vec(move bytes)
+}
+
+@derive(Copy)
+priv enum Frames { Cpu([hevc.Frame]), Apple([hevc.apple.Frame]) }
+
+priv fn Frames.shape(p: Frames, i: u64) -> (u64, u64, u64) {
+    match p {
+        .Cpu(v) => (v[i].width, v[i].height, v[i].depth)
+        .Apple(v) => (v[i].width, v[i].height, v[i].depth)
+    }
+}
+
+priv fn write_yuv(p: Frames, i: u64, fd: std.os.Fd, crc: bool, mut buf: std.bytes.Bytes)
+    needs { std.sys.Fs, hevc.apple.Native } fails { dropin.Hand } {
+    try {
+        match p {
+            .Cpu(cpu) => return yuv(cpu[i], fd, crc, mut buf)?
+            .Apple(images) => download(images[i], mut buf, false)?
+        }
+        if crc {
+            let sum = std.hash.crc32_from(0, buf.view_of())
+            std.sys.Fs.write_all(fd, std.bytes.of_str("$sum\n"))?
+        } else { std.sys.Fs.write_all(fd, buf.view_of())? }
+    } catch {
+        hevc.Bad { why } => fail dropin.hand(why)
+        std.sys.IoError { path, kind } => fail dropin.hand("$path: $kind")
+    }
+}
+
+priv fn write_planar(p: Frames, files: [std.os.Fd], crc: bool, parallel: bool,
+                   other: std.sync.Mutex<std.bytes.Bytes>, mut buf: std.bytes.Bytes)
+    needs { std.sys.Fs, std.tasks.Tasks, hevc.apple.Native } fails { dropin.Hand } {
+    if !parallel {
+        for k in 0..files.len() { write_yuv(p, k, files[k], crc, mut buf)? }
+        return
+    }
+    let pair = scope {
+        let a = fork { other.with { mut scratch => try write_yuv(p, 0, files[0], crc, mut scratch) } }
+        let b = try write_yuv(p, 1, files[1], crc, mut buf)
+        (a.join_ok(), move b)
+    }
+    let (left, right) = move pair
+    left?
+    right?
+}
+
+priv fn run(args: Vec<str>) needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, std.tasks.Tasks, hevc.apple.Native } fails { std.sys.IoError, hevc.Bad, mp4.Bad, dropin.Hand } {
+    let mode = decoder(args)?
+    let say = (std.sys.Env.var("SMEAR_SAY") ?? "") == "1"
+    let args = args[args.len() - 7..]
     let path = args[0].clone()
     let which = args[1].clone()
     let selected = args[2].clone()
@@ -54,6 +130,7 @@ priv fn run(args: Vec<str>) needs { std.sys.Fs, std.sys.Stdio, std.tasks.Tasks }
     let size = args[4].clone()
     let folder = args[6].clone()
     let threads = dropin.whole_of(args[5], "threads per track")?
+    if threads == 0 || threads > 64 { fail hevc.Bad { why: "give 1 to 64 decoder threads per track" } }
     let indices: Vec<u64> = []
     if selected != "all" {
         for word in selected.split(",") { indices.push(dropin.whole_of(word, "display index")?) }
@@ -68,15 +145,19 @@ priv fn run(args: Vec<str>) needs { std.sys.Fs, std.sys.Stdio, std.tasks.Tasks }
         else { [hevc.video_track(m, dropin.whole_of(which, "video ordinal")?)?] }
     let stack = form == "stack"
     if stack && tracks.len() != 2 { fail dropin.hand("stack needs a pair") }
+    let metal = form == "metal"
+    if metal {
+        if mode != .VideoToolbox || size != "native" { fail dropin.hand("metal needs --hwaccel videotoolbox and native size") }
+    }
     let pixels: dropin.Pixels = match form {
-        "png" | "yuv" | "crc32" => .Own, "rgb24" => .Rgb, "gray" => .Gray, "stack" => .Rgba,
+        "png" | "yuv" | "crc32" | "metal" => .Own, "rgb24" => .Rgb, "gray" => .Gray, "stack" => .Rgba,
         _ => fail dropin.hand(USAGE),
     }
     let sheets: Vec<dropin.Sheet> = []
     let presses: Vec<dropin.Press> = []
     if form == "crc32" && size != "native" { fail dropin.hand("checksums use native YUV") }
     let raw = (form == "yuv" || form == "crc32") && size == "native"
-    if !raw {
+    if !raw && !metal {
         for k in tracks {
             let (s, _) = dropin.sheet_of(path, m, k, 0)?
             let (w, h) = if size == "native" { (s.w, s.h) } else {
@@ -90,67 +171,129 @@ priv fn run(args: Vec<str>) needs { std.sys.Fs, std.sys.Stdio, std.tasks.Tasks }
             sheets.push(move s)
         }
     }
-    let files = Vec.new_linear<std.os.Fd>()
-    defer files.drain_with { move f => std.sys.Fs.close_quiet(move f) }
-    let buf = std.bytes.Bytes.new()
-    let out = std.bytes.Bytes.new()
-    let other = std.sync.Mutex.new(std.bytes.Bytes.new())
-    defer { let _ = std.sync.Mutex.into_inner(move other) }
-    let told = false
-    hevc.extract(m, map.view_of(), tracks, indices, threads) { clocks, pictures =>
-        if files.len() == 0 {
-            if stack { files.push_linear(fresh("$folder/stack.rgba")?) }
-            else {
-                // Check both names before creating either file. CreateNew
-                // still guards against a file appearing after this check.
-                let names: Vec<str> = []
-                for c in clocks {
-                    let name = if form == "png" { "$folder/track-${c.track}-${c.index}.png" } else { "$folder/track-${c.track}.$form" }
-                    if clocks.len() > 1 && std.sys.Fs.exists(name)? { fail dropin.hand("$name already exists") }
-                    names.push(move name)
+    let o = Output {
+        form, folder, raw, stack, metal, threads, sheets: move sheets, presses: move presses,
+        files: Vec.new_linear(), caches: Vec.new_linear(), buf: std.bytes.Bytes.new(), out: std.bytes.Bytes.new(),
+        other: std.sync.Mutex.new(std.bytes.Bytes.new()),
+    }
+    defer o.close()
+    if metal { o.caches.push_linear(hevc.apple.TextureCache.new()?) }
+    // Auto may fall back only before the first callback. Never replay
+    // output, including when the first write or texture binding failed.
+    let cpu = mode == .Cpu
+    if !cpu {
+        let begun = false
+        hevc.apple.extract(m, map.view_of(), tracks, indices) { clocks, images =>
+            if say && !begun {
+                for k in 0..clocks.len() {
+                    let f: view hevc.apple.Frame = images[k]
+                    let range = if f.full_range { "full" } else { "video" }
+                    std.sys.Stdio.eprintln("smear-extract: VideoToolbox hardware verified, track ${clocks[k].track}, ${f.width}x${f.height}, ${f.depth}-bit $range range")
                 }
-                for name in names { files.push_linear(fresh(name)?) }
             }
-        }
-        // Write the two planar streams independently. Join before returning
-        // the borrowed pictures, with just one small buffer per output.
-        if raw {
-            let crc = form == "crc32"
-            if clocks.len() == 2 && threads > 1 {
-                let pair = scope {
-                    let a = fork { other.with { mut scratch => try yuv(pictures[0], files[0], crc, mut scratch) } }
-                    let b = try yuv(pictures[1], files[1], crc, mut buf)
-                    (a.join_ok(), move b)
-                }
-                let (left, right) = move pair
-                left?
-                right?
-            } else {
-                for k in 0..clocks.len() { yuv(pictures[k], files[k], crc, mut buf)? }
+            begun = true
+            o.emit(clocks, .Apple(images), say)?
+        } catch {
+            hevc.Bad { why } => {
+                if begun || mode != .Auto { fail hevc.Bad { why } }
+                if say { std.sys.Stdio.eprintln("smear-extract: $why, using CPU") }
+                cpu = true
             }
-        } else {
-            for k in 0..clocks.len() {
-                let f: view hevc.Frame = pictures[k]
-                let s = sheets[k]
-                if f.width != s.w || f.height != s.h || f.depth != s.depth || f.chroma_depth != s.depth { fail dropin.hand("the picture format changed") }
-                buf.clear()
-                if presses[k].luma_only() { for j in 0..f.pieces() / 3 { f.write_piece(j, mut buf) } } else { f.write(mut buf) }
-                presses[k].make(buf.view_of(), mut out)?
-                std.sys.Fs.write_all(files[if stack { 0u64 } else { k }], out)?
+            _ => ?
+        }
+    }
+    if cpu {
+        hevc.extract(m, map.view_of(), tracks, indices, threads) { clocks, pictures =>
+            if !o.told && say { std.sys.Stdio.eprintln("smear-extract: native CPU HEVC") }
+            o.emit(clocks, .Cpu(pictures), say)?
+        }?
+    }
+    close_files(mut o.files)?
+}
+
+priv struct Output {
+    form: str
+    folder: str
+    raw: bool
+    stack: bool
+    metal: bool
+    threads: u64
+    sheets: Vec<dropin.Sheet>
+    presses: Vec<dropin.Press>
+    files: Vec<std.os.Fd>
+    caches: Vec<hevc.apple.TextureCache>
+    buf: std.bytes.Bytes
+    out: std.bytes.Bytes
+    other: std.sync.Mutex<std.bytes.Bytes>
+    told: bool = false
+}
+
+priv fn Output.close(move o: Output) needs { std.sys.Fs, hevc.apple.Native } {
+    let Output { files, caches, other, .. } = move o
+    files.drain_with { move f => std.sys.Fs.close_quiet(move f) }
+    caches.drain_with { move c => c.close() }
+    let _ = std.sync.Mutex.into_inner(move other)
+}
+
+priv fn Output.emit(mut o: Output, clocks: [hevc.Clock], p: Frames, say: bool)
+    needs { std.sys.Fs, std.sys.Stdio, std.tasks.Tasks, hevc.apple.Native } fails { std.sys.IoError, hevc.Bad, dropin.Hand } {
+    if !o.metal && o.files.len() == 0 {
+        if o.stack { o.files.push_linear(fresh("${o.folder}/stack.rgba")?) }
+        else {
+            // Check both names before creating either file. CreateNew
+            // still guards against a file appearing after this check.
+            let names: Vec<str> = []
+            for c in clocks {
+                let name = if o.form == "png" { "${o.folder}/track-${c.track}-${c.index}.png" } else { "${o.folder}/track-${c.track}.${o.form}" }
+                if clocks.len() > 1 && std.sys.Fs.exists(name)? { fail dropin.hand("$name already exists") }
+                names.push(move name)
             }
-            if form == "png" { close_files(mut files)? }
+            for name in names { o.files.push_linear(fresh(name)?) }
         }
-        // Only announce the index after writing every selected track.
-        if !told {
-            std.sys.Stdio.write_out(b"index,track,pts,timescale,width,height,depth\n")?
-            told = true
+    }
+    // Write the two planar streams independently. Join before returning
+    // the borrowed pictures. Metal consumers need no CPU plane copy.
+    if o.metal {
+        let .Apple(images) = p else { fail dropin.hand("metal needs VideoToolbox") }
+        for image in images {
+            let y = o.caches[0].plane(image, 0)?
+            defer y.close()
+            let uv = o.caches[0].plane(image, 1)?
+            defer uv.close()
+            if y.metal() == 0 || uv.metal() == 0 { fail dropin.hand("could not bind both Metal textures") }
         }
+        if say && !o.told { std.sys.Stdio.eprintln("smear-extract: Metal luma and chroma textures verified") }
+    } else if o.raw {
+        let crc = o.form == "crc32"
+        write_planar(p, o.files, crc, clocks.len() == 2 && o.threads > 1, o.other, mut o.buf)?
+    } else {
         for k in 0..clocks.len() {
-            let c = clocks[k]
-            let f: view hevc.Frame = pictures[k]
-            let row = "${c.index},${c.track},${c.pts},${c.timescale},${f.width},${f.height},${f.depth}\n"
-            std.sys.Stdio.write_out(std.bytes.of_str(row))?
+            let s = o.sheets[k]
+            let luma = o.presses[k].luma_only()
+            if p.shape(k) != (s.w, s.h, s.depth) { fail dropin.hand("the picture format changed") }
+            match p {
+                .Apple(images) => download(images[k], mut o.buf, luma)?
+                .Cpu(pictures) => {
+                    let f: view hevc.Frame = pictures[k]
+                    if f.chroma_depth != s.depth { fail dropin.hand("the picture format changed") }
+                    o.buf.clear()
+                    if luma { for j in 0..f.pieces() / 3 { f.write_piece(j, mut o.buf) } } else { f.write(mut o.buf) }
+                }
+            }
+            o.presses[k].make(o.buf.view_of(), mut o.out)?
+            std.sys.Fs.write_all(o.files[if o.stack { 0u64 } else { k }], o.out)?
         }
-    }?
-    close_files(mut files)?
+        if o.form == "png" { close_files(mut o.files)? }
+    }
+    // Only announce the index after writing every selected track.
+    if !o.told {
+        std.sys.Stdio.write_out(b"index,track,pts,timescale,width,height,depth\n")?
+        o.told = true
+    }
+    for k in 0..clocks.len() {
+        let c = clocks[k]
+        let (w, h, depth) = p.shape(k)
+        let row = "${c.index},${c.track},${c.pts},${c.timescale},$w,$h,$depth\n"
+        std.sys.Stdio.write_out(std.bytes.of_str(row))?
+    }
 }

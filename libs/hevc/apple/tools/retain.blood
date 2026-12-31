@@ -1,0 +1,39 @@
+/// A downstream consumer may need a frame beyond the callback. Keep the
+/// first pair while decoding more, then read it after both sessions close.
+namespace hevc.apple.tools
+
+pub fn main() -> u8 {
+    provide { std.sys.Host, hevc.apple.Native } {
+        try {
+            let args = std.os.args()
+            if args.len() != 1 { fail hevc.Bad { why: "give one file with two HEVC tracks" } }
+            let saved = Vec.new_linear<hevc.apple.Frame>()
+            defer saved.drain_with { move image => image.close() }
+            keep_first(args[0], mut saved)?
+            let buf: Vec<u8> = []
+            for f in saved {
+                if f.pixel_buffer() == 0 { fail hevc.Bad { why: "missing pixel buffer" } }
+                f.planar(mut buf)?
+                std.sys.Stdio.write_out(buf)?
+            }
+            0
+        } catch {
+            hevc.Bad { why } | mp4.Bad { why } => { std.sys.Stdio.eprintln(why); 1 }
+            std.sys.IoError { kind, .. } => { std.sys.Stdio.eprintln("$kind"); 1 }
+        }
+    }
+}
+
+fn keep_first(path: str, mut saved: Vec<hevc.apple.Frame>) needs { std.sys.Fs, hevc.apple.Native } fails { std.sys.IoError, mp4.Bad, hevc.Bad } {
+    let fd = std.sys.Fs.open(path, .Read)?
+    defer std.sys.Fs.close_quiet(move fd)
+    let movie = mp4.Movie.read(fd)?
+    let map = std.sys.Fs.mmap_ro_fd(fd)?
+    defer std.ReadMap.close(move map) ?? ()
+    let tracks = [hevc.video_track(movie, 0)?, hevc.video_track(movie, 1)?]
+    hevc.apple.extract(movie, map.view_of(), tracks, [0, 1, 7, 22]) { clocks, images =>
+        if clocks[0].index == 0 {
+            for f in images { saved.push_linear(f.retain()) }
+        }
+    }?
+}

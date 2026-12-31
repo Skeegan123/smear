@@ -3,6 +3,7 @@ Workspace {
     members: [
         ".",
         "dropin",
+        "dropin/extract",
         "dropin/system",
         "dropin/tls",
         "probe",
@@ -24,6 +25,7 @@ Workspace {
         "libs/h264",
         "libs/h264enc",
         "libs/hevc",
+        "libs/hevc/apple",
         "libs/hevcenc",
         "libs/hls",
         "libs/jpeg",
