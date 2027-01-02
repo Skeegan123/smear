@@ -25,6 +25,8 @@ Other packages get pictures one after the other from `hevc.Video.next`; the head
 
 ## Indexed extraction
 
+For hardware decoding on macOS, see [VideoToolbox and Metal](hevc-apple.md).
+
 Use [`hevc.extract`](../libs/hevc/extract.blood) with one HEVC track, or a
 pair from the same MP4 or MOV in file order. Resolve a zero-based video
 ordinal with `hevc.video_track(movie, n)`. It counts every video codec and
